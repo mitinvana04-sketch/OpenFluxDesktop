@@ -70,6 +70,9 @@ func TestVolgaExitBurst(t *testing.T) {
 	if err := relay.deliver([][]byte{full}); err == nil || !strings.Contains(err.Error(), "status 413 (body=") {
 		t.Fatalf("expected size diagnostic, got %v", err)
 	}
+	if carrier.stats.HTTP413.Load() != 1 || carrier.stats.LastBadStatus.Load() != 413 || carrier.stats.HTTPDoErrors.Load() != 0 {
+		t.Fatal("wrong HTTP failure counters")
+	}
 	oldSize := len(<-posts)
 	if len(posts) != 0 {
 		t.Fatal("retried a 413")

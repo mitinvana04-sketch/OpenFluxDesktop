@@ -1,30 +1,36 @@
 --- a/main.go
 +++ b/main.go
-@@ -332,4 +332,5 @@
+@@ -332,4 +332,6 @@
  	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
  	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
++	exitDNSTCP := flag.Bool("exit-dns-tcp", false, "Send mapped UDP DNS questions to the selected resolver over TCP")
 +	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: redirect one private DNS address (UDP/TCP 53) to a reachable resolver")
  	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
  	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
-@@ -426,4 +427,7 @@
+@@ -426,4 +428,9 @@
                                 WinDivert.dll + WinDivert64.sys beside the core.
    -m, --mode=l4                Stream proxy (TCP termination + re-dial).
 +      --exit-dns-map=<private-ip>,<resolver-ip>
 +                               L4 exit only. Map UDP/TCP port 53 for this
 +                               one private IPv4 address. Off by default.
++      --exit-dns-tcp           Use TCP to the mapped DNS resolver for UDP
++                               queries. Requires --exit-dns-map.
    -l, --local-ip=<ip>          Egress IP for SNAT. Auto-detected.
  
-@@ -721,4 +725,14 @@
+@@ -721,4 +728,17 @@
  	}
  
++	if *exitDNSTCP && *exitDNSMap == "" {
++		log.Fatal("--exit-dns-tcp requires --exit-dns-map")
++	}
 +	if *exitDNSMap != "" {
 +		if *role != roleExit || *mode != "l4" {
 +			log.Fatal("--exit-dns-map requires --role=exit --mode=l4")
 +		}
-+		if err := tunnel.SetExitDNSMap(*exitDNSMap); err != nil {
++		if err := tunnel.SetExitDNSMap(*exitDNSMap, *exitDNSTCP); err != nil {
 +			log.Fatalf("--exit-dns-map: %v", err)
 +		}
-+		log.Printf("[EXIT-DNS] UDP/TCP 53 mapping enabled: %s", *exitDNSMap)
++		log.Printf("[EXIT-DNS] UDP/TCP 53 mapping enabled: %s udp-via-tcp=%t", *exitDNSMap, *exitDNSTCP)
 +	}
 +
  	if *codec != codecBatched && *codec != codecLegacy {
@@ -38,15 +44,24 @@
 +	dnsUDP      exitDNSStats
  	stopOnce    sync.Once
  	cc          string // the congestion control new connections use
-@@ -254,5 +254,6 @@
+@@ -253,6 +253,15 @@
+ 	}
  	local := gonet.NewUDPConn(&wq, ep)
++	if m := exitDNS.Load(); m != nil && m.from == dest && m.viaTCP {
++		utils.SafeGo("exit.dns-tcp", func() {
++			defer t.udpFlows.Add(-1)
++			defer local.Close()
++			t.dnsUDP.serveTCP(local, m.to)
++		})
++		return true
++	}
  	noteUDPBypassesUpstream()
 -	remote, err := dialExitUDP(dest)
 +	target := exitDestination(dest)
 +	remote, err := dialExitUDP(target)
  	if err != nil {
  		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
-@@ -288,4 +289,11 @@
+@@ -288,4 +297,11 @@
  					return
  				}
 +				if target != dest {
@@ -58,31 +73,53 @@
 +				}
  			}
  		}
-@@ -313,5 +321,5 @@
+@@ -313,5 +329,5 @@
  
  	utils.SafeGo("exit.flow", func() {
 -		remote, err := dialExitTCP(dest)
 +		remote, err := dialExitTCP(exitDestination(dest))
  		if err != nil {
  			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
-@@ -463,5 +471,5 @@
+@@ -463,5 +479,5 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
 +				t.tunnelEP.packetIn.Load()+t.tunnelEP.packetOut.Load(),
  				stats.TCP.CurrentConnected.Value(),
  				stats.TCP.CurrentEstablished.Value(),
-@@ -469,6 +477,9 @@
+@@ -469,6 +485,10 @@
  			)
  			if utils.DebugEnabled() {
 +				if t.isExitNode && exitDNS.Load() != nil {
-+					utils.Debugf("[EXIT-DNS] mapped UDP sent=%d replies=%d", t.dnsUDP.sent.Load(), t.dnsUDP.received.Load())
++					utils.Debugf("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
++						t.dnsUDP.sent.Load(), t.dnsUDP.received.Load(), t.dnsUDP.failed.Load(), t.dnsUDP.truncated.Load())
 +				}
  				tc := stats.TCP
 -				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-drops=%d",
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
  					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
  					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
+--- a/tunnel/upstream.go
++++ b/tunnel/upstream.go
+@@ -93,6 +93,10 @@
+ // when one is set.
+ func dialExitTCP(dest string) (net.Conn, error) {
++	return dialExitTCPTimeout(dest, 10*time.Second)
++}
++
++func dialExitTCPTimeout(dest string, timeout time.Duration) (net.Conn, error) {
+ 	if u := exitUpstream.Load(); u != nil {
+-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+ 		defer cancel()
+ 		return u.d.DialContext(ctx, "tcp", dest)
+@@ -101,5 +105,5 @@
+ 		return nil, fmt.Errorf("kill-switch: upstream SOCKS5 required but not configured or failed")
+ 	}
+-	return net.DialTimeout("tcp", dest, 10*time.Second)
++	return net.DialTimeout("tcp", dest, timeout)
+ }
+ 
 --- a/transport/registry/registry.go
 +++ b/transport/registry/registry.go
 @@ -84,5 +84,10 @@
@@ -99,10 +136,31 @@
  		} else {
 --- a/transport/yandex/vyandex.go
 +++ b/transport/yandex/vyandex.go
-@@ -897,4 +897,11 @@
+@@ -151,4 +151,7 @@
+ 	HTTPReqsSent      atomic.Uint64
+ 	HTTPReqsFailed    atomic.Uint64
++	LastBadStatus     atomic.Uint32
++	HTTP413           atomic.Uint64
++	HTTPDoErrors      atomic.Uint64
+ 	WSReconnects      atomic.Uint64
+ 	QueueDrops        atomic.Uint64
+@@ -889,4 +892,5 @@
+ 	resp, err := client.Do(req)
+ 	if err != nil {
++		r.stats.HTTPDoErrors.Add(1)
+ 		return err
+ 	}
+@@ -894,7 +898,18 @@
+ 	io.Copy(io.Discard, resp.Body)
+ 
++	if resp.StatusCode != 204 && resp.StatusCode != 200 {
++		r.stats.LastBadStatus.Store(uint32(resp.StatusCode))
++	}
+ 	if resp.StatusCode == http.StatusUnauthorized {
  		return fmt.Errorf("%w: status %d", errAuthRejected, resp.StatusCode)
  	}
 +	if resp.StatusCode == http.StatusRequestEntityTooLarge {
++		r.stats.HTTP413.Add(1)
 +		// Repeating an unchanged oversized request would only add load.
 +		if utils.Throttled("volga.http413", 5*time.Second) {
 +			utils.Infof("[VOLGA] HTTP 413: body=%d bytes, records=%d", len(bodyCopy), len(batch))
@@ -111,9 +169,24 @@
 +	}
  	if resp.StatusCode != 204 && resp.StatusCode != 200 {
  		return fmt.Errorf("status %d", resp.StatusCode)
-@@ -1252,4 +1259,5 @@
+@@ -1252,4 +1267,5 @@
  type YandexVolgaTransport struct {
  	*transport.BaseTransport
 +	exitProfile bool
  
  	docURL string
+@@ -1462,5 +1478,5 @@
+ 			batched := t.stats.PacketsBatched.Load()
+ 
+-			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d",
++			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d",
+ 				(sent-lastSent)/5, (bytes-lastBytes)/5/1024,
+ 				(httpReqs-lastHTTP)/5, failed-lastFailed,
+@@ -1468,5 +1484,6 @@
+ 				float64(batched-lastBatched)/float64(maxU64(batches-lastBatches, 1)),
+ 				(recv-lastRecv)/5, (recvBytes-lastRecvBytes)/5/1024,
+-				t.stats.WorkerBusy.Load(), t.config.WorkerCount)
++				t.stats.WorkerBusy.Load(), t.config.WorkerCount,
++				t.stats.LastBadStatus.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load())
+ 
+ 			lastSent, lastBytes = sent, bytes

@@ -16,13 +16,19 @@ func TestExitDNSMap(t *testing.T) {
 		"missing", "8.8.8.8,1.1.1.1", "10.1.2.3,dns.example", "10.1.2.3,::1",
 		"10.1.2.3,0.0.0.0", "10.1.2.3,10.1.2.3", "10.1.2.3,1.1.1.1:54",
 	} {
-		if SetExitDNSMap(s) == nil {
+		if SetExitDNSMap(s, false) == nil {
 			t.Errorf("accepted invalid mapping %q", s)
 		}
 	}
+	if SetExitDNSMap("", true) == nil {
+		t.Fatal("enabled TCP without a mapping")
+	}
 	const src = "10.1.2.3:53"
-	if err := SetExitDNSMap("10.1.2.3,192.168.1.1"); err != nil {
+	if err := SetExitDNSMap("10.1.2.3,192.168.1.1", true); err != nil {
 		t.Fatal(err)
+	}
+	if !exitDNS.Load().viaTCP {
+		t.Fatal("TCP option lost")
 	}
 	for addr, want := range map[string]string{
 		src: "192.168.1.1:53", "10.1.2.3:853": "10.1.2.3:853",
@@ -33,7 +39,7 @@ func TestExitDNSMap(t *testing.T) {
 			t.Errorf("destination(%q) = %q, want %q", addr, got, want)
 		}
 	}
-	if err := SetExitDNSMap(""); err != nil || exitDestination(src) != src {
+	if err := SetExitDNSMap("", false); err != nil || exitDestination(src) != src {
 		t.Fatal("disabled map changed the destination")
 	}
 }
@@ -45,7 +51,7 @@ func TestExitDNSRoundTrip(t *testing.T) {
 	t.Setenv("OPENFLUX_EXIT_SOCKS5", "")
 	old := exitDNS.Load()
 	t.Cleanup(func() { exitDNS.Store(old) })
-	for _, proto := range []string{"udp", "tcp"} {
+	for _, proto := range []string{"udp", "tcp", "udp-via-tcp"} {
 		t.Run(proto, func(t *testing.T) {
 			const dest = "10.1.2.3:53"
 			// A query for example.org and a response with the same ID.
@@ -66,7 +72,7 @@ func TestExitDNSRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer s.Close()
-				exitDNS.Store(&exitDNSMap{dest, s.LocalAddr().String()})
+				exitDNS.Store(&exitDNSMap{from: dest, to: s.LocalAddr().String()})
 				go func() {
 					buf := make([]byte, 512)
 					n, addr, err := s.ReadFrom(buf)
@@ -75,15 +81,18 @@ func TestExitDNSRoundTrip(t *testing.T) {
 					}
 				}()
 			} else {
-				dial = client.DialTCP
-				q = append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...)
-				r = append(binary.BigEndian.AppendUint16(nil, uint16(len(r))), r...)
+				wireQ := append(binary.BigEndian.AppendUint16(nil, uint16(len(q))), q...)
+				wireR := append(binary.BigEndian.AppendUint16(nil, uint16(len(r))), r...)
+				if proto == "tcp" {
+					dial = client.DialTCP
+					q, r = wireQ, wireR
+				}
 				s, err := net.Listen("tcp4", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer s.Close()
-				exitDNS.Store(&exitDNSMap{dest, s.Addr().String()})
+				exitDNS.Store(&exitDNSMap{from: dest, to: s.Addr().String(), viaTCP: proto == "udp-via-tcp"})
 				go func() {
 					c, err := s.Accept()
 					if err != nil {
@@ -91,9 +100,10 @@ func TestExitDNSRoundTrip(t *testing.T) {
 					}
 					defer c.Close()
 					_ = c.SetDeadline(deadline)
-					buf := make([]byte, len(q))
-					if _, err := io.ReadFull(c, buf); err == nil && bytes.Equal(buf, q) {
-						_, _ = c.Write(r)
+					buf := make([]byte, len(wireQ))
+					if _, err := io.ReadFull(c, buf); err == nil && bytes.Equal(buf, wireQ) {
+						_, _ = c.Write(wireR[:1])
+						_, _ = c.Write(wireR[1:])
 					}
 				}()
 			}
@@ -116,13 +126,13 @@ func TestExitDNSRoundTrip(t *testing.T) {
 			if !bytes.Equal(got, r) {
 				t.Fatal("altered DNS response")
 			}
-			if proto == "udp" {
+			if proto != "tcp" {
 				// The client may read the packet before the write returns.
-				for exit.dnsUDP.received.Load() == 0 && time.Now().Before(deadline) {
+				for (exit.dnsUDP.sent.Load() == 0 || exit.dnsUDP.received.Load() == 0) && time.Now().Before(deadline) {
 					time.Sleep(time.Millisecond)
 				}
 				if exit.dnsUDP.sent.Load() != 1 || exit.dnsUDP.received.Load() != 1 {
-					t.Fatal("expected one mapped datagram in each direction")
+					t.Fatalf("expected one datagram each way, sent=%d replies=%d", exit.dnsUDP.sent.Load(), exit.dnsUDP.received.Load())
 				}
 			} else if exit.dnsUDP.sent.Load() != 0 || exit.dnsUDP.received.Load() != 0 {
 				t.Fatal("TCP changed UDP counters")

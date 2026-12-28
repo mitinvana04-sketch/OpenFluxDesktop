@@ -13,12 +13,13 @@ import (
 // travels in a profile, and the peer cannot choose a replacement resolver.
 type exitDNSMap struct {
 	from, to string
+	viaTCP   bool
 }
 
-// Successful datagram writes on mapped UDP flows, across all DNS ports
-// on the client. Count no names, addresses or payloads.
+// Count mapped UDP questions sent upstream and replies passed back to the
+// tunnel. Locally generated failures do not count as upstream replies.
 type exitDNSStats struct {
-	sent, received atomic.Uint64
+	sent, received, failed, truncated atomic.Uint64
 }
 
 var exitDNS atomic.Pointer[exitDNSMap]
@@ -26,8 +27,11 @@ var exitDNS atomic.Pointer[exitDNSMap]
 // SetExitDNSMap replaces one private resolver at the L4 dial boundary.
 // Preserve the original gVisor endpoints, including the reply source.
 // Limit both endpoints to DNS port 53. Never resolve a hostname here.
-func SetExitDNSMap(spec string) error {
+func SetExitDNSMap(spec string, viaTCP bool) error {
 	if spec == "" {
+		if viaTCP {
+			return fmt.Errorf("TCP requires a DNS mapping")
+		}
 		exitDNS.Store(nil)
 		return nil
 	}
@@ -40,7 +44,7 @@ func SetExitDNSMap(spec string) error {
 	if err != nil || !to.Is4() || !to.IsGlobalUnicast() || from == to {
 		return fmt.Errorf("resolver must be a different unicast IPv4 address")
 	}
-	exitDNS.Store(&exitDNSMap{from: from.String() + ":53", to: to.String() + ":53"})
+	exitDNS.Store(&exitDNSMap{from: from.String() + ":53", to: to.String() + ":53", viaTCP: viaTCP})
 	return nil
 }
 
