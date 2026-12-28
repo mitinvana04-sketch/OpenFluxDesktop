@@ -1,0 +1,67 @@
+--- a/main.go
++++ b/main.go
+@@ -332,4 +332,5 @@
+ 	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
+ 	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
++	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: redirect one private DNS address (UDP/TCP 53) to a reachable resolver")
+ 	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
+ 	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
+@@ -426,4 +427,7 @@
+                                WinDivert.dll + WinDivert64.sys beside the core.
+   -m, --mode=l4                Stream proxy (TCP termination + re-dial).
++      --exit-dns-map=<private-ip>,<resolver-ip>
++                               L4 exit only. Map UDP/TCP port 53 for this
++                               one private IPv4 address. Off by default.
+   -l, --local-ip=<ip>          Egress IP for SNAT. Auto-detected.
+ 
+@@ -721,4 +725,14 @@
+ 	}
+ 
++	if *exitDNSMap != "" {
++		if *role != roleExit || *mode != "l4" {
++			log.Fatal("--exit-dns-map requires --role=exit --mode=l4")
++		}
++		if err := tunnel.SetExitDNSMap(*exitDNSMap); err != nil {
++			log.Fatalf("--exit-dns-map: %v", err)
++		}
++		log.Printf("[EXIT-DNS] UDP/TCP 53 mapping enabled: %s", *exitDNSMap)
++	}
++
+ 	if *codec != codecBatched && *codec != codecLegacy {
+ 		log.Fatalf("--codec: unknown value %q (want batched|legacy)", *codec)
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -63,5 +63,4 @@
+ 	exitMode    ExitMode
+ 	startTime   time.Time
+-	packetCount atomic.Uint64
+ 	stopOnce    sync.Once
+ 	cc          string // the congestion control new connections use
+@@ -254,5 +253,5 @@
+ 	local := gonet.NewUDPConn(&wq, ep)
+ 	noteUDPBypassesUpstream()
+-	remote, err := dialExitUDP(dest)
++	remote, err := dialExitUDP(exitDestination(dest))
+ 	if err != nil {
+ 		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
+@@ -313,5 +312,5 @@
+ 
+ 	utils.SafeGo("exit.flow", func() {
+-		remote, err := dialExitTCP(dest)
++		remote, err := dialExitTCP(exitDestination(dest))
+ 		if err != nil {
+ 			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
+@@ -463,5 +462,5 @@
+ 				time.Since(t.startTime).Round(time.Second),
+ 				t.exitMode.String(),
+-				t.packetCount.Load(),
++				t.tunnelEP.packetIn.Load()+t.tunnelEP.packetOut.Load(),
+ 				stats.TCP.CurrentConnected.Value(),
+ 				stats.TCP.CurrentEstablished.Value(),
+@@ -470,5 +469,5 @@
+ 			if utils.DebugEnabled() {
+ 				tc := stats.TCP
+-				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-drops=%d",
++				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
+ 					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
+ 					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),

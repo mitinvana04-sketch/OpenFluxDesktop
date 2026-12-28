@@ -38,6 +38,8 @@ programs ──> Wintun / utun  or  SOCKS5 / HTTP ──> OpenFlux core ──> 
                                                   (bundled)         priorities, failover       --mode l4 | l3
 ```
 
+[Standalone L4 server with optional DNS mapping](server/README.md) · Build and test a separate exit binary for clients with network-specific DNS.
+
 ## Capabilities
 
 ### Tunnel
