@@ -116,6 +116,17 @@ func TestExitDNSRoundTrip(t *testing.T) {
 			if !bytes.Equal(got, r) {
 				t.Fatal("altered DNS response")
 			}
+			if proto == "udp" {
+				// The client may read the packet before the write returns.
+				for exit.dnsUDP.received.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if exit.dnsUDP.sent.Load() != 1 || exit.dnsUDP.received.Load() != 1 {
+					t.Fatal("expected one mapped datagram in each direction")
+				}
+			} else if exit.dnsUDP.sent.Load() != 0 || exit.dnsUDP.received.Load() != 0 {
+				t.Fatal("TCP changed UDP counters")
+			}
 			if exit.tunnelEP.packetIn.Load() == 0 || exit.tunnelEP.packetOut.Load() == 0 {
 				t.Fatal("missing packet counters")
 			}

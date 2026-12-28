@@ -31,37 +31,89 @@
  		log.Fatalf("--codec: unknown value %q (want batched|legacy)", *codec)
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
-@@ -63,5 +63,4 @@
+@@ -63,5 +63,5 @@
  	exitMode    ExitMode
  	startTime   time.Time
 -	packetCount atomic.Uint64
++	dnsUDP      exitDNSStats
  	stopOnce    sync.Once
  	cc          string // the congestion control new connections use
-@@ -254,5 +253,5 @@
+@@ -254,5 +254,6 @@
  	local := gonet.NewUDPConn(&wq, ep)
  	noteUDPBypassesUpstream()
 -	remote, err := dialExitUDP(dest)
-+	remote, err := dialExitUDP(exitDestination(dest))
++	target := exitDestination(dest)
++	remote, err := dialExitUDP(target)
  	if err != nil {
  		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
-@@ -313,5 +312,5 @@
+@@ -288,4 +289,11 @@
+ 					return
+ 				}
++				if target != dest {
++					if src == local {
++						t.dnsUDP.sent.Add(1)
++					} else {
++						t.dnsUDP.received.Add(1)
++					}
++				}
+ 			}
+ 		}
+@@ -313,5 +321,5 @@
  
  	utils.SafeGo("exit.flow", func() {
 -		remote, err := dialExitTCP(dest)
 +		remote, err := dialExitTCP(exitDestination(dest))
  		if err != nil {
  			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
-@@ -463,5 +462,5 @@
+@@ -463,5 +471,5 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
 +				t.tunnelEP.packetIn.Load()+t.tunnelEP.packetOut.Load(),
  				stats.TCP.CurrentConnected.Value(),
  				stats.TCP.CurrentEstablished.Value(),
-@@ -470,5 +469,5 @@
+@@ -469,6 +477,9 @@
+ 			)
  			if utils.DebugEnabled() {
++				if t.isExitNode && exitDNS.Load() != nil {
++					utils.Debugf("[EXIT-DNS] mapped UDP sent=%d replies=%d", t.dnsUDP.sent.Load(), t.dnsUDP.received.Load())
++				}
  				tc := stats.TCP
 -				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-drops=%d",
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
  					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
  					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
+--- a/transport/registry/registry.go
++++ b/transport/registry/registry.go
+@@ -84,5 +84,10 @@
+ 	case "vyandex":
+ 		var t *yandex.YandexVolgaTransport
+-		if o.LowMemory {
++		if o.IsExit && (strings.TrimSpace(url) == "" || url == transport.ContextPlaceholder) {
++			return nil, errors.New("missing vyandex document URL: check --url or --url-file")
++		}
++		if o.IsExit && !o.LowMemory {
++			t = yandex.NewVolgaExit(url, base)
++		} else if o.LowMemory {
+ 			t = yandex.NewYandexVolgaTransportWithConfig(url, base, yandex.SlimVolgaConfig())
+ 		} else {
+--- a/transport/yandex/vyandex.go
++++ b/transport/yandex/vyandex.go
+@@ -897,4 +897,11 @@
+ 		return fmt.Errorf("%w: status %d", errAuthRejected, resp.StatusCode)
+ 	}
++	if resp.StatusCode == http.StatusRequestEntityTooLarge {
++		// Repeating an unchanged oversized request would only add load.
++		if utils.Throttled("volga.http413", 5*time.Second) {
++			utils.Infof("[VOLGA] HTTP 413: body=%d bytes, records=%d", len(bodyCopy), len(batch))
++		}
++		return fmt.Errorf("status 413 (body=%d bytes, records=%d)", len(bodyCopy), len(batch))
++	}
+ 	if resp.StatusCode != 204 && resp.StatusCode != 200 {
+ 		return fmt.Errorf("status %d", resp.StatusCode)
+@@ -1252,4 +1259,5 @@
+ type YandexVolgaTransport struct {
+ 	*transport.BaseTransport
++	exitProfile bool
+ 
+ 	docURL string

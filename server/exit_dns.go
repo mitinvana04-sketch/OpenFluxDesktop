@@ -15,6 +15,12 @@ type exitDNSMap struct {
 	from, to string
 }
 
+// Successful datagram writes on mapped UDP flows, across all DNS ports
+// on the client. Count no names, addresses or payloads.
+type exitDNSStats struct {
+	sent, received atomic.Uint64
+}
+
 var exitDNS atomic.Pointer[exitDNSMap]
 
 // SetExitDNSMap replaces one private resolver at the L4 dial boundary.
