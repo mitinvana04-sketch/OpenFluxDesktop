@@ -21,7 +21,7 @@ const (
 func NewVolgaExit(docURL string, base transport.TransportConfig) *YandexVolgaTransport {
 	cfg := DefaultVolgaConfig()
 	cfg.WorkerCount = 1
-	cfg.QueueSize = 8
+	cfg.QueueSize = 2
 	cfg.BatchSize = 8
 	cfg.BatchMaxBytes = volgaExitPostBytes
 	cfg.BatchTimeout = 15 * time.Millisecond

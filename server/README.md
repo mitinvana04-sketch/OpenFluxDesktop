@@ -1,16 +1,16 @@
-# OpenFlux · standalone L4 exit v5
+# OpenFlux · standalone L4 exit v6
 
 This build preserves the client protocol and the pinned core. Changes apply to the standalone exit. The desktop app's built-in executable and its downloads remain separate.
 
 ## Windows 11 x64
 
 1. Отключи OpenFlux на телефоне. Останови старый сервер в CMD через Ctrl+C. Сохрани прежние файлы для отката.
-2. Положи `Start-OpenFlux-v5.cmd` и `openflux-exit-v5-windows-amd64.exe` рядом с `secret.txt`, `yandex_cookies.txt` и `document.txt` действующего профиля. Если последнего файла нет, скрипт запросит ссылку на документ и сохранит её локально.
-3. Запусти `Start-OpenFlux-v5.cmd`. Проверка Windows запрашивает адрес docs.yandex.ru по TCP/53 у каждого из двух серверов Яндекс DNS. Если оба результата `[DNS-CHECK]` показывают `FAILED`, проверь доступность DNS с ПК. Проверка носит справочный характер. Запуск продолжается и при ошибке.
-4. Дождись `[VOLGA] exit profile` и успешного входа. На одном телефоне подключи прежний профиль, открой https://example.org и проверь результат в браузере. После отключения подожди пять секунд перед повторным подключением.
-5. Если сайт не открывается, сравни строки `[EXIT-DNS]`, `[EXIT-TCP]` и `[VOLGA-STATS]` за одну минуту. Рост `replies` и `down_bytes` подтверждает передачу в стек туннеля на ПК. Получение этих данных на телефоне проверяется отдельно. Полный журнал, ключ, QR-код, ссылку и cookies оставь у себя.
+2. Положи `Start-OpenFlux-v6.cmd` и `openflux-exit-v6-windows-amd64.exe` рядом с `secret.txt`, `yandex_cookies.txt` и `document.txt` действующего профиля. Если последнего файла нет, скрипт запросит ссылку на документ и сохранит её локально.
+3. Запусти `Start-OpenFlux-v6.cmd`. Проверка Windows запрашивает адрес docs.yandex.ru по TCP/53 у каждого из двух серверов Яндекс DNS. Если оба результата `[DNS-CHECK]` показывают `FAILED`, проверь доступность DNS с ПК. Проверка носит справочный характер. Запуск продолжается и при ошибке.
+4. Дождись `[EXIT-WEB] fair queue active` и успешного входа. На одном телефоне подключи прежний профиль. Сначала без звонка открой https://example.org/ в новой вкладке Chrome. Затем повтори проверку одновременно со звонком. После отключения подожди пять секунд перед повторным подключением.
+5. Если сайт не открывается, запиши код ошибки браузера и сравни строки `[EXIT-WEB]`, `[EXIT-DNS]`, `[EXIT-TCP]` и `[VOLGA-STATS]` за одну минуту. Рост `replies` и `down_bytes` подтверждает передачу в стек туннеля на ПК. В строке `[EXIT-WEB]` рост `first_acked` показывает, что телефон подтвердил получение первого сегмента с данными по TCP на порту 80 или 443. Это может быть ответ TLS на любом из подключений. Сам факт загрузки страницы проверяй в браузере. Полный журнал, ключ, QR-код, ссылку и cookies оставь у себя.
 
-Скрипт включает Яндекс DNS Базовый для процесса сервера и всех обычных запросов IPv4 на порт 53 из туннеля. Участок от сервера до резолвера использует DNS по TCP без шифрования. Яндекс видит запрашиваемые имена. Настройки Windows и Android сохраняются. Защищённый DNS в браузере или ОС может идти отдельно. Для отката останови v5 через Ctrl+C и запусти старый CMD.
+Скрипт включает Яндекс DNS Базовый для процесса сервера и всех обычных запросов IPv4 на порт 53 из туннеля. Участок от сервера до резолвера использует DNS по TCP без шифрования. Яндекс видит запрашиваемые имена. Настройки Windows и Android сохраняются. Защищённый DNS в браузере или ОС может идти отдельно. Для отката останови v6 через Ctrl+C и запусти старый CMD.
 
 ## Build from this fork
 
@@ -19,13 +19,13 @@ Use Git, Bash, tar and the Go version in `OpenFlux/go.mod` or newer. From the re
 ```bash
 git submodule update --init OpenFlux
 bash scripts/build-exit.sh windows amd64
-cp build/server/openflux-exit-windows-amd64.exe openflux-exit-v5-windows-amd64.exe
-cp server/Start-OpenFlux-v5.cmd .
+cp build/server/openflux-exit-windows-amd64.exe openflux-exit-v6-windows-amd64.exe
+cp server/Start-OpenFlux-v6.cmd .
 ```
 
 The script exports the pinned commit to a temporary directory, applies `server/core.patch`, copies the Go files, tests DNS, L4 streams, HTTPS, Session and the relay, then builds the executable. It leaves the submodules untouched. Use `linux amd64` for a Linux exit. Keep private runtime files outside the checkout.
 
-For the slower offline loss test run `OPENFLUX_TEST_RELAY=1 bash scripts/build-exit.sh windows amd64`. It serves 60,395 deterministic bytes over HTTPS on loopback. A local HTTP transport on the return path enforces a synthetic 4096-byte body limit, returns one 429 and loses one data submission. The test checks the entire response, split and retry counters, the unconfirmed record count and TCP retransmission. The test adapter is excluded from the executable.
+For the two slower offline tests run `OPENFLUX_TEST_RELAY=1 bash scripts/build-exit.sh windows amd64`. The load test starts a new HTTPS request while 30 TCP transfers share the same paced return path. All 31 use port 443. The loss test serves 60,395 deterministic bytes over HTTPS on loopback. A local HTTP transport on the return path enforces a synthetic 4096-byte body limit, returns one 429 and loses one data submission. The test checks the entire response, split and retry counters, the unconfirmed record count and TCP retransmission. The test adapter is excluded from the executable.
 
 ## Resolver choices
 
@@ -43,19 +43,26 @@ A clean TCP EOF closes only the corresponding write side where supported. The op
 
 An exit serves one negotiated client at a time. With `--exit-protect-active` and `--negotiate`, accepted inbound IPv4 traffic defers new replacement offers for five seconds. Keepalives do not extend the interval. An offer already made can finish normally. This optional setting leaves authentication intact.
 
+### Sharing a paced return path
+
+In a negotiated Volga exit, queued IP packets are scheduled per flow before framing. DNS responses and TCP control packets get early service. Connections on ports 80 and 443 can get a head start for their first 6144 sequence bytes, including TLS negotiation. One turn in four favors short datagrams and interactive traffic, and every fourth turn serves the next active flow in round-robin order. Packets keep their order within each flow. The queue is bounded to 256 waiting packets, subject to the batch byte budget. A full packet queue can wait for the configured stuck interval (default three seconds). Rejected sends are counted. The HTTP worker still processes records in order.
+
+For L4 exits with a single paced carrier the tunnel stack limits each TCP send buffer to 3600 bytes. This keeps large responses from filling the return queue before a new connection starts. It trades some single-flow throughput for responsiveness. The host adapters, Android receive window and wire format stay unchanged.
+
 ## Volga on the exit
 
-The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target at most 1536 bytes before encryption, even with a larger batch override. A single packet can travel alone. Leave MTU and batching overrides unset for the tested defaults. The exit uses one worker and an eight-record queue. While waiting to send, it can group up to eight independent records within 4608 framed bytes before Base64 and JSON. These are local budgets. The service's actual limits are unknown.
+The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target at most 1536 bytes before encryption, even with a larger batch override. A single packet can travel alone. Leave MTU and batching overrides unset for the tested defaults. The exit uses one worker and a two-record queue ahead of HTTP serialization. While waiting to send, it can group up to eight independent records within 4608 framed bytes before Base64 and JSON. These are local budgets. The service's actual limits are unknown.
 
 * POSTs start at least 500 ms apart. HTTP 429 pauses sending for the longer of Retry-After (seconds or HTTP date) and exponential backoff from two seconds to one minute. At most two retries reuse the same request and operation IDs, each only for a pause of at most five seconds. Longer pauses still apply to subsequent traffic. The rate recovers gradually. Allow the worker to wait.
 * HTTP 413 splits a rejected group in order at whole-record boundaries. Subsequent grouping falls back to 1536 framed bytes. A single rejected record is counted as unconfirmed. Ambiguous network errors never trigger automatic replay by the worker.
-* A saturated queue waits up to 500 ms for space before reporting a failed enqueue to the sender. Outer layers can retry. Throughput may remain low under service limits.
+* A saturated relay queue waits up to 500 ms for space before reporting a failed enqueue to the sender. Outer layers can retry. Throughput may remain low under service limits.
 
 ## Reading the counters
 
 | Log | Meaning |
 | --- | --- |
 | `[EXIT-DNS]` | `sent` counts UDP questions written upstream. `replies` counts valid upstream responses handed to the tunnel. `failed` and `truncated` track errors and TC responses in TCP forwarding mode. |
+| `[EXIT-WEB]` | TCP ports 80 and 443 across all apps. `syn` includes attempts and repeats. `opened` counts outbound connections. `first_data` counts first return data at the tunnel stack. `first_acked` observes a peer TCP acknowledgement covering that segment. `rst` counts resets in either direction, `udp443` counts UDP packets from the phone to port 443, and `all_send_errors` covers rejected sends across all ports. The bounded tracker samples at most 1024 pending flows and logs aggregate counts only. |
 | `[EXIT-TCP]` | `opened` counts successful connections, including `dns_tcp` on port 53. `up_bytes` and `down_bytes` count bytes written to the next socket. Check `dial_fail`, `copy_fail`, `retrans` and `udp_limit` for connection errors, retransmissions and UDP flow saturation. |
 | `[VOLGA-STATS]` | The first four fields cover five seconds. Bytes include overhead. `posts` counts accepted submissions and `fail` counts failed worker groups. Other counters accumulate except the current `queued` depth. |
 | `total_429`, `recovered_429` | Rejections and successful retries. Multiple rejections can belong to a single POST. |

@@ -163,6 +163,7 @@ func TestVolgaExitSmallRecords(t *testing.T) {
 			posts = append(posts, raw)
 			return exitReply(204, ""), nil
 		})
+		r.Start()
 		var packets [][]byte
 		for i, n := range []int{1400, 1400, 1900, 1300} {
 			p := bytes.Repeat([]byte{byte(i + 1)}, n)
@@ -171,7 +172,6 @@ func TestVolgaExitSmallRecords(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		r.Start()
 		time.Sleep(time.Second)
 		r.Stop()
 		if len(posts) != 2 {

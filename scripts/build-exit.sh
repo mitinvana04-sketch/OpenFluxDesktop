@@ -28,14 +28,14 @@ git -C "$core" -c core.autocrlf=false archive "$pin" | tar -xf - -C "$tmp"
   cd "$tmp"
   git apply --no-index --whitespace=error-all "$root/server/core.patch"
   cp "$root"/server/exit_dns*.go "$root"/server/exit_tcp*.go "$root/server/exit_mtu_test.go" tunnel/
-  cp "$root/server/exit_session_test.go" transport/
+  cp "$root/server/exit_session_test.go" "$root"/server/exit_queue*.go transport/
   cp "$root"/server/volga_exit*.go transport/yandex/
   cp "$root/server/volga_registry_test.go" transport/registry/
   export CGO_ENABLED=0
   unset GOOS GOARCH
   go test -mod=readonly -buildvcs=false -count=1 -run '^(TestExitDNS|TestExitTCP|TestVolgaExit|TestExitProtectActive)' ./transport ./tunnel ./transport/yandex ./transport/registry
   if [[ "${OPENFLUX_TEST_RELAY:-0}" == 1 ]]; then
-    go test -mod=readonly -buildvcs=false -count=1 -tags exitrelaytest -run '^TestVolgaExitRelayLoss$' -v ./tunnel
+    go test -mod=readonly -buildvcs=false -count=1 -tags exitrelaytest -run '^TestVolgaExit(RelayLoss|WebLoad)$' -v ./tunnel
   fi
   GOOS="$os" GOARCH="$arch" go build -mod=readonly -buildvcs=false -trimpath -ldflags '-s -w' -o "$out/$name" .
 )

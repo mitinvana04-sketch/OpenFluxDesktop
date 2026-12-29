@@ -5,6 +5,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport"
 )
 
 // These are stream bytes accepted by the next socket, not end-to-end acknowledgements.
@@ -73,4 +75,14 @@ func (s *exitTCPStats) bridge(local, remote net.Conn, stop <-chan struct{}) {
 			last = now
 		}
 	}
+}
+
+func pacedExit(t transport.Transport) bool {
+	if m, ok := t.(interface{ Session() *transport.Session }); ok {
+		t = m.Session()
+	}
+	if s, ok := t.(*transport.Session); ok {
+		return s.PacedExit()
+	}
+	return false
 }

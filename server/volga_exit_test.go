@@ -32,7 +32,7 @@ func TestVolgaExitBurst(t *testing.T) {
 	t.Setenv("OPENFLUX_BATCH_COUNT", "")
 	t.Setenv("OPENFLUX_BATCH_LINGER_MS", "")
 	carrier := NewVolgaExit("https://example.invalid", transport.DefaultConfig())
-	if carrier.config.WorkerCount != 1 || carrier.config.BatchMaxBytes != volgaExitPostBytes || carrier.config.QueueSize != 8 {
+	if carrier.config.WorkerCount != 1 || carrier.config.BatchMaxBytes != volgaExitPostBytes || carrier.config.QueueSize != 2 {
 		t.Fatal("unexpected exit limits")
 	}
 	var shared atomic.Pointer[volgaAuth]

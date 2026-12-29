@@ -68,21 +68,68 @@
 -	"io"
  	"net"
  	"os"
-@@ -63,5 +62,6 @@
+@@ -63,5 +62,7 @@
  	exitMode    ExitMode
  	startTime   time.Time
 -	packetCount atomic.Uint64
 +	dnsUDP      exitDNSStats
 +	streams     exitTCPStats
++	web         *webStats
  	stopOnce    sync.Once
  	cc          string // the congestion control new connections use
-@@ -239,4 +239,5 @@
+@@ -147,4 +148,16 @@
+ 
+ 	TuneTCP(t.gvisorStack)
++	if isExitNode && mode == ExitModeL4 && pacedExit(trans) {
++		t.web = &webStats{}
++		// Avoid buffering megabytes per socket behind a low-rate return
++		// path. Backpressure the origin before the shared queue fills up.
++		const flight = 3600
++		limit := tcpip.TCPSendBufferSizeRangeOption{Min: flight, Default: flight, Max: flight}
++		if err := t.gvisorStack.SetTransportProtocolOption(tcp.ProtocolNumber, &limit); err != nil {
++			utils.Infof("[EXIT-WEB] send buffer limit failed: %v", err)
++		} else {
++			utils.Infof("[EXIT-WEB] fair queue active, TCP send buffer=%d bytes", flight)
++		}
++	}
+ 
+ 	// Detect loss only by duplicate ACKs and the RTO, without RACK-TLP. The
+@@ -171,4 +184,7 @@
+ 	tunnelEP.onOutgoingPacket = func(data []byte) {
+ 		network.LogPacket("TUNNEL", toPeer, data)
++		if t.web != nil {
++			t.web.observe(data, false)
++		}
+ 		if err := trans.Send(data); err != nil {
+ 			utils.Debugf("[TUNNEL] trans.Send error: %v", err)
+@@ -186,5 +202,11 @@
+ 			}
+ 			var written []byte
+-			if err := fs.SendFill(size, func(dst []byte) { fill(dst); written = dst }); err != nil {
++			if err := fs.SendFill(size, func(dst []byte) {
++				fill(dst)
++				written = dst
++				if t.web != nil {
++					t.web.observe(dst, false)
++				}
++			}); err != nil {
+ 				utils.Debugf("[TUNNEL] trans.SendFill error: %v", err)
+ 				t.refused(err, written)
+@@ -211,4 +233,7 @@
+ 	trans.Receive(func(data []byte) {
+ 		network.LogPacket("TUNNEL", fromPeer, data)
++		if t.web != nil {
++			t.web.observe(data, true)
++		}
+ 		tunnelEP.InjectInbound(data)
+ 	})
+@@ -239,4 +264,5 @@
  func (t *TCPTunnel) handleExitUDP(r *udp.ForwarderRequest) bool {
  	if t.udpFlows.Add(1) > 256 {
 +		t.streams.udpLimited.Add(1)
  		t.udpFlows.Add(-1)
  		return true
-@@ -253,6 +254,15 @@
+@@ -253,6 +279,15 @@
  	}
  	local := gonet.NewUDPConn(&wq, ep)
 +	target, viaTCP := exitDestination(dest)
@@ -99,7 +146,7 @@
 +	remote, err := dialExitUDP(target)
  	if err != nil {
  		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
-@@ -288,4 +298,11 @@
+@@ -288,4 +323,11 @@
  					return
  				}
 +				if target != dest {
@@ -111,7 +158,7 @@
 +				}
  			}
  		}
-@@ -313,6 +330,8 @@
+@@ -313,6 +355,11 @@
  
  	utils.SafeGo("exit.flow", func() {
 -		remote, err := dialExitTCP(dest)
@@ -119,9 +166,12 @@
 +		remote, err := dialMappedTCP(target, 10*time.Second)
  		if err != nil {
 +			t.streams.dialFailed.Add(1)
++			if t.web != nil && (id.LocalPort == 80 || id.LocalPort == 443) {
++				t.web.dialFailed.Add(1)
++			}
  			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
  			local.Close()
-@@ -330,14 +349,9 @@
+@@ -330,14 +377,12 @@
  		utils.Debugf("[EXIT] %s connected", dest)
  
 -		go func() {
@@ -135,13 +185,16 @@
 -		local.Close()
 -		remote.Close()
 +		t.streams.connected.Add(1)
++		if t.web != nil && (id.LocalPort == 80 || id.LocalPort == 443) {
++			t.web.opened.Add(1)
++		}
 +		if id.LocalPort == 53 {
 +			t.streams.dns.Add(1)
 +		}
 +		t.streams.bridge(local, remote, t.stopCh)
  	})
  }
-@@ -463,12 +477,19 @@
+@@ -463,12 +508,22 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
@@ -150,6 +203,9 @@
  				stats.TCP.CurrentEstablished.Value(),
  				retrans, carrier.QueueWaits, carrier.SendRetries,
  			)
++			if t.web != nil {
++				t.web.report()
++			}
 +			if t.isExitNode && exitDNS.Load() != nil {
 +				utils.Infof("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
 +					t.dnsUDP.sent.Load(), t.dnsUDP.received.Load(), t.dnsUDP.failed.Load(), t.dnsUDP.truncated.Load())
@@ -163,6 +219,14 @@
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
  					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
  					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
+@@ -564,4 +619,7 @@
+ // wrote it; it is only read here.
+ func (t *TCPTunnel) refused(err error, orig []byte) {
++	if t.web != nil {
++		t.web.refused.Add(1)
++	}
+ 	var big *transport.PacketTooLargeError
+ 	if !errors.As(err, &big) || len(orig) < header.IPv4MinimumSize {
 --- a/tunnel/upstream.go
 +++ b/tunnel/upstream.go
 @@ -93,7 +93,15 @@
@@ -410,7 +474,7 @@
 +	lastIPv4      time.Time // last accepted data from this peer, excluding keepalives
  	candidate     *candidatePeer
  	candidateLast time.Time
-@@ -241,4 +243,12 @@
+@@ -241,4 +243,13 @@
  		priority:  priority,
  	}
 +	if p, ok := raw.(interface{ ExitBatchDelay() func() time.Duration }); ok && s.exit {
@@ -419,17 +483,18 @@
 +			// A single encrypted record cannot be split after a 413.
 +			link.batched.maxBatchBytes = min(batchHint, link.batched.maxBatchBytes)
 +			link.batched.strictBatch = true
++			link.batched.initExitQueue()
 +		}
 +	}
  	cheap := false
  	if c, ok := raw.(CheapBytesCarrier); ok {
-@@ -794,4 +804,5 @@
+@@ -794,4 +805,5 @@
  
  func (s *Session) resetLocked() {
 +	s.lastIPv4 = time.Time{}
  	s.ready = false
  	s.peer = [32]byte{}
-@@ -1520,4 +1531,12 @@
+@@ -1520,4 +1532,12 @@
  }
  
 +// ProtectActiveExit gives an active client priority over a second process
@@ -442,13 +507,13 @@
 +
  func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
  	now := time.Now()
-@@ -1528,4 +1547,5 @@
+@@ -1528,4 +1548,5 @@
  
  	if cand != nil && cand.sender == sender && env.Peer == cand.local {
 +		s.lastIPv4 = time.Time{}
  		s.local = cand.local
  		s.peer = sender
-@@ -1558,4 +1578,13 @@
+@@ -1558,4 +1579,13 @@
  		return
  	}
 +	// Only defer a new offer. A candidate that already received an offer
@@ -462,7 +527,7 @@
 +	}
  	if cand == nil || cand.sender != sender {
  		if now.Sub(s.candidateLast) < candidateInterval {
-@@ -1639,4 +1668,7 @@
+@@ -1639,4 +1669,7 @@
  	}
  	link.lastHeard = time.Now()
 +	if s.protectActive {
@@ -506,13 +571,48 @@
  
 --- a/transport/batched.go
 +++ b/transport/batched.go
-@@ -67,4 +67,5 @@
+@@ -51,5 +51,7 @@
+ 	Transport
+ 
+-	queue chan []byte
++	queue     chan []byte
++	exitQ     *exitFlowQueue
++	exitReady chan struct{}
+ 	// ctrl carries control frames (TrySend): they go out ahead of the queued data, and a full ctrl drops
+ 	// the frame, so nothing that sends one can be held by a carrier that takes nothing.
+@@ -67,4 +69,5 @@
  	space         chan struct{}
  	lingerMs      int
 +	exitDelay     func() time.Duration // optional time until the next permitted POST
  	maxBatchBytes int
  	maxBatchCount int
-@@ -472,5 +473,11 @@
+@@ -205,4 +208,11 @@
+ 		return err
+ 	}
++	if b.exitQ != nil {
++		if err := b.sendExit(p); err != nil {
++			b.queuedBytes.Add(-int64(len(p)))
++			return err
++		}
++		return nil
++	}
+ 	select {
+ 	case <-b.stopCh:
+@@ -424,4 +434,6 @@
+ 					return
+ 				case first = <-b.ctrl:
++				case <-b.exitReady:
++					first = b.takeExit()
+ 				case first = <-b.queue:
+ 					b.took(first)
+@@ -445,4 +457,6 @@
+ 			default:
+ 				select {
++				case <-b.exitReady:
++					p = b.takeExit()
+ 				case p = <-b.queue:
+ 					b.took(p)
+@@ -472,5 +486,11 @@
  			time.Since(b.lastFlush) > time.Duration(b.lingerMs)*time.Millisecond
  		if !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
 -			timer := time.NewTimer(time.Duration(b.lingerMs) * time.Millisecond)
@@ -525,7 +625,20 @@
 +			timer := time.NewTimer(linger)
  		linger:
  			for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
-@@ -506,5 +513,11 @@
+@@ -487,4 +507,12 @@
+ 					batch = append(batch, p)
+ 					size += 2 + len(p)
++				case <-b.exitReady:
++					p := b.takeExit()
++					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
++						carry = p
++						break linger
++					}
++					batch = append(batch, p)
++					size += 2 + len(p)
+ 				case p := <-b.queue:
+ 					b.took(p)
+@@ -506,5 +534,11 @@
  		}
  
 -		encoded := encodeBatchGated(batch, &b.gate)

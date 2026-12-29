@@ -40,6 +40,37 @@ func TestVolgaExitHTTPS(t *testing.T) {
 
 func runVolgaExitHTTPS(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVolgaTransport) transport.Transport, upload, download []byte, timeout time.Duration) uint64 {
 	t.Helper()
+	client, exit := webPair(t, wrap)
+	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		input, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(input, upload) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(download)
+	}))
+	defer web.Close()
+	old := exitUpstream.Swap(&upstreamDialer{d: localHTTPSDialer(web.Listener.Addr().String())})
+	defer exitUpstream.Store(old)
+	browser := web.Client()
+	browser.Timeout = timeout
+	browser.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return client.DialTCP("192.0.2.1:443")
+	}
+	resp, err := browser.Post(web.URL, "application/octet-stream", bytes.NewReader(upload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, download) {
+		t.Fatalf("status %d, received %d bytes: %v", resp.StatusCode, len(got), err)
+	}
+	return exit.gvisorStack.Stats().TCP.Retransmits.Value()
+}
+
+func webPair(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVolgaTransport) transport.Transport) (*TCPTunnel, *TCPTunnel) {
+	t.Helper()
 	for _, k := range []string{"OPENFLUX_TUNNEL_MTU", "OPENFLUX_BATCH_BYTES", "OPENFLUX_STRICT_PROXY", "OPENFLUX_EXIT_SOCKS5"} {
 		t.Setenv(k, "")
 	}
@@ -77,9 +108,9 @@ func runVolgaExitHTTPS(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVol
 	}
 
 	exit := NewTCPTunnelMode(exitSession, true, ExitModeL4)
-	defer exit.Close()
+	t.Cleanup(exit.Close)
 	client := NewTCPTunnelMode(clientSession, false, ExitModeL4)
-	defer client.Close()
+	t.Cleanup(client.Close)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		_, ready := clientSession.PeerParameters()
@@ -92,30 +123,5 @@ func runVolgaExitHTTPS(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVol
 		t.Fatalf("unexpected client/exit MTU %d/%d", client.tunnelEP.MTU(), exit.tunnelEP.MTU())
 	}
 
-	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		input, err := io.ReadAll(r.Body)
-		if err != nil || !bytes.Equal(input, upload) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		_, _ = w.Write(download)
-	}))
-	defer web.Close()
-	old := exitUpstream.Swap(&upstreamDialer{d: localHTTPSDialer(web.Listener.Addr().String())})
-	defer exitUpstream.Store(old)
-	browser := web.Client()
-	browser.Timeout = timeout
-	browser.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
-		return client.DialTCP("192.0.2.1:443")
-	}
-	resp, err := browser.Post(web.URL, "application/octet-stream", bytes.NewReader(upload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	got, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, download) {
-		t.Fatalf("status %d, received %d bytes: %v", resp.StatusCode, len(got), err)
-	}
-	return exit.gvisorStack.Stats().TCP.Retransmits.Value()
+	return client, exit
 }
