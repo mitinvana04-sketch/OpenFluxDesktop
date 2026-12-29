@@ -2,6 +2,7 @@ package yandex
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -14,7 +15,7 @@ import (
 )
 
 // This is a conservative local ceiling. The provider may require a longer pause.
-const volgaMinInterval = 250 * time.Millisecond
+const volgaMinInterval = 500 * time.Millisecond
 
 // All incarnations of the one exit worker share the same schedule, including
 // across cookie refreshes. The lock is never held while waiting or doing I/O.
@@ -89,7 +90,7 @@ func (p *volgaExitPacer) accepted() {
 	p.mu.Unlock()
 }
 
-// Only an explicit rejection may be tried again once. Reuse the exact
+// Only an explicit rejection may be retried at most twice. Reuse the exact
 // operation IDs and bytes. Never replay a timeout or ambiguous network error.
 func (r *relayClient) postRelay(client *http.Client, req *http.Request) (*http.Response, error) {
 	p := r.config.exitPacer
@@ -127,8 +128,8 @@ func (r *relayClient) postRelay(client *http.Client, req *http.Request) (*http.R
 			r.stats.HTTP429.Add(1)
 			r.stats.LastBadStatus.Store(http.StatusTooManyRequests)
 			delay := p.rejected(resp.Header.Get("Retry-After"))
-			retry := attempt == 0 && req.GetBody != nil && delay <= 5*time.Second
-			utils.Infof("[VOLGA] HTTP 429: pause=%v retry_once=%t", delay, retry)
+			retry := attempt < 2 && req.GetBody != nil && delay <= 5*time.Second
+			utils.Infof("[VOLGA] HTTP 429: pause=%v attempt=%d retry=%t", delay, attempt+1, retry)
 			if retry {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				resp.Body.Close()
@@ -137,4 +138,57 @@ func (r *relayClient) postRelay(client *http.Client, req *http.Request) (*http.R
 		}
 		return resp, nil
 	}
+}
+
+// remaining only observes the schedule. It never makes a reservation.
+func (p *volgaExitPacer) remaining() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return max(0, time.Until(p.next))
+}
+
+// ExitBatchDelay is a local Session hint. Leave enough time for the
+// transport's own batching timer and never wait out a long Retry-After
+// in the Session layer. postRelay enforces the full pause separately.
+func (t *YandexVolgaTransport) ExitBatchDelay() func() time.Duration {
+	if p := t.config.exitPacer; p != nil {
+		return func() time.Duration {
+			return min(500*time.Millisecond, max(0, p.remaining()-t.config.BatchTimeout))
+		}
+	}
+	return nil
+}
+
+var errExitOversize = errors.New("status 413")
+
+func (p *volgaExitPacer) paused() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.backoff > 0 && time.Now().Before(p.next)
+}
+
+// A 413 explicitly refused this POST. Split only whole, independent
+// records, in order, never a record's contents. A worker batch has at
+// most eight records. Every child goes through the same HTTP scheduler.
+// Never replay a successful sibling or retry an ambiguous I/O error.
+func (r *relayClient) deliverRecords(batch [][]byte) error {
+	err := r.deliver(batch)
+	if err == nil || r.config.exitPacer == nil {
+		return err
+	}
+	if len(batch) > 1 && errors.Is(err, errExitOversize) && r.ctx.Err() == nil {
+		r.stats.Split413.Add(1)
+		mid := len(batch) / 2
+		left := r.deliverRecords(batch[:mid])
+		if r.ctx.Err() != nil || (left != nil && r.config.exitPacer.paused()) {
+			r.stats.Unconfirmed.Add(uint64(len(batch) - mid))
+			return errors.Join(left, r.ctx.Err())
+		}
+		return errors.Join(left, r.deliverRecords(batch[mid:]))
+	}
+	r.stats.Unconfirmed.Add(uint64(len(batch)))
+	return err
 }

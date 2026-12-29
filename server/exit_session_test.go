@@ -1,9 +1,12 @@
 package transport
 
 import (
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
 // A second instance can announce itself on the same carrier while the VPN
@@ -58,5 +61,29 @@ func TestExitProtectActive(t *testing.T) {
 	defer exit.mu.Unlock()
 	if exit.peer != other || !exit.lastIPv4.IsZero() {
 		t.Fatal("confirmed replacement did not start with a clean data clock")
+	}
+}
+
+// A context can contain the full private document URL. Normal session
+// diagnostics must still work without printing either profile value.
+func TestExitProtectActiveLogPrivacy(t *testing.T) {
+	var seen, leaked atomic.Bool
+	utils.SetLogSink(func(line string) {
+		if strings.Contains(line, "context #1") {
+			seen.Store(true)
+		}
+		if strings.Contains(line, "example.invalid") {
+			leaked.Store(true)
+		}
+	})
+	defer utils.SetLogSink(nil)
+	// Diagnostics are throttled per side, so isolate repeated runs.
+	r := &keyRing{keyStore: &keyStore{side: t.Name() + time.Now().String(), exit: true, keys: []*contextKeys{
+		{context: "https://example.invalid/private-profile"},
+		{context: "https://example.invalid/alternate-profile"},
+	}}}
+	r.adopt(1, true)
+	if !seen.Load() || leaked.Load() {
+		t.Fatal("expected a context index without profile URLs")
 	}
 }

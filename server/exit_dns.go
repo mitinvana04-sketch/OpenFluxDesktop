@@ -13,6 +13,7 @@ import (
 // Like the exit upstream, this is local process configuration. It never
 // travels in a profile, and the peer cannot choose a replacement resolver.
 type exitDNSMap struct {
+	all    bool
 	from   map[string]bool
 	to     string
 	viaTCP bool
@@ -64,6 +65,13 @@ func SetExitDNSMap(spec string, viaTCP bool) error {
 func exitDestination(dest string) (target string, viaTCP bool) {
 	m := exitDNS.Load()
 	if m == nil || !strings.HasSuffix(dest, ":53") {
+		return dest, false
+	}
+	if m.all {
+		ep, err := netip.ParseAddrPort(dest)
+		if err == nil && ep.Addr().Is4() && ep.Port() == 53 {
+			return m.to, true
+		}
 		return dest, false
 	}
 	if m.from[dest] {

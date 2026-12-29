@@ -91,13 +91,13 @@ func TestVolgaExitRepeatedLimit(t *testing.T) {
 			return exitReply(429, ""), nil
 		})
 		defer r.Stop()
-		if err := r.deliver([][]byte{{1}}); err == nil || len(times) != 2 {
-			t.Fatal("expected a single retry")
+		if err := r.deliver([][]byte{{1}}); err == nil || len(times) != 3 {
+			t.Fatal("expected exactly two retries")
 		}
 		if err := r.deliver([][]byte{{2}}); err == nil {
 			t.Fatal("missing second refusal")
 		}
-		if !slices.Equal(times, []time.Duration{0, 2 * time.Second, 6 * time.Second}) {
+		if !slices.Equal(times, []time.Duration{0, 2 * time.Second, 6 * time.Second, 14 * time.Second}) {
 			t.Fatalf("unexpected schedule %v", times)
 		}
 	})
@@ -164,7 +164,7 @@ func TestVolgaExitSmallRecords(t *testing.T) {
 			return exitReply(204, ""), nil
 		})
 		var packets [][]byte
-		for i, n := range []int{600, 600, 400, 700} {
+		for i, n := range []int{1400, 1400, 1900, 1300} {
 			p := bytes.Repeat([]byte{byte(i + 1)}, n)
 			packets = append(packets, p)
 			if err := r.Send(p); err != nil {
@@ -179,9 +179,170 @@ func TestVolgaExitSmallRecords(t *testing.T) {
 		}
 		for i, b := range posts {
 			parts := decodeBatch(b)
-			if len(b) > volgaExitBatchBytes || len(parts) != 2 || !bytes.Equal(parts[0], packets[2*i]) || !bytes.Equal(parts[1], packets[2*i+1]) {
+			if len(b) > volgaExitPostBytes || len(parts) != 2 || !bytes.Equal(parts[0], packets[2*i]) || !bytes.Equal(parts[1], packets[2*i+1]) {
 				t.Fatalf("changed record or size in POST %d", i)
 			}
+		}
+	})
+}
+
+func TestVolgaExitDuringWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posts := make(chan []byte, 5)
+		r := exitTestRelay(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			var post struct {
+				Message struct{ Bundle []json.RawMessage }
+			}
+			if err := json.NewDecoder(req.Body).Decode(&post); err != nil {
+				return nil, err
+			}
+			var blob []byte
+			if err := json.Unmarshal(post.Message.Bundle[2], &blob); err != nil {
+				return nil, err
+			}
+			posts <- blob
+			return exitReply(204, ""), nil
+		})
+		r.Start()
+		defer r.Stop()
+		// During a long Retry-After, the worker can still collect replies.
+		r.config.exitPacer.rejected("4")
+		for i := range 5 {
+			if err := r.Send(bytes.Repeat([]byte{byte(i + 1)}, 400)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		synctest.Wait()
+		if len(posts) != 0 {
+			t.Fatal("sent before the service pause ended")
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if len(posts) != 1 {
+			t.Fatalf("expected a single grouped POST, got %d", len(posts))
+		}
+		if post := <-posts; len(decodeBatch(post)) != 5 || len(post) != 2010 {
+			t.Fatal("missing or corrupted grouped records")
+		}
+	})
+}
+
+func TestVolgaExitQueueCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := exitTestRelay(nil)
+		for range cap(r.batchQueue) {
+			if err := r.Send([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := time.Now()
+		if err := r.Send([]byte{2}); err == nil || time.Since(start) != 500*time.Millisecond {
+			t.Fatal("expected a bounded wait at capacity")
+		}
+		done := make(chan error, 1)
+		go func() { done <- r.Send([]byte{3}) }()
+		synctest.Wait()
+		r.Stop()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("send on stop: %v", err)
+		}
+		if r.stats.QueueWaits.Load() != 2 || r.stats.QueueDrops.Load() != 1 {
+			t.Fatal("waits and failed enqueues were not counted separately")
+		}
+	})
+}
+
+func TestVolgaExitSplitAndRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var times []time.Duration
+		var successful []byte
+		var attempts [][]byte
+		r := exitTestRelay(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			blob, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			attempts = append(attempts, blob)
+			times = append(times, time.Since(start))
+			var m struct {
+				Message struct{ Bundle []json.RawMessage }
+			}
+			if err := json.Unmarshal(blob, &m); err != nil {
+				return nil, err
+			}
+			var data []byte
+			if err := json.Unmarshal(m.Message.Bundle[2], &data); err != nil {
+				return nil, err
+			}
+			parts := decodeBatch(data)
+			if len(parts) > 2 {
+				return exitReply(413, ""), nil
+			}
+			if len(attempts) == 2 || len(attempts) == 3 {
+				return exitReply(429, "1"), nil
+			}
+			for _, p := range parts {
+				successful = append(successful, p...)
+			}
+			return exitReply(204, ""), nil
+		})
+		defer r.Stop()
+		if err := r.deliverRecords([][]byte{{1}, {2}, {3}, {4}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(attempts) != 5 || !bytes.Equal(attempts[1], attempts[2]) || !bytes.Equal(attempts[2], attempts[3]) || !bytes.Equal(successful, []byte{1, 2, 3, 4}) {
+			t.Fatalf("incorrect order or duplication: %v", successful)
+		}
+		if times[1] < volgaMinInterval || times[2]-times[1] < 2*time.Second || times[3]-times[2] < 4*time.Second || times[4]-times[3] < volgaMinInterval {
+			t.Fatal(times)
+		}
+		if r.stats.Unconfirmed.Load() != 0 || r.stats.Split413.Load() != 1 || r.stats.HTTPReqsSent.Load() != 2 || r.stats.Recovered429.Load() != 1 {
+			t.Fatal("incorrect split counters")
+		}
+	})
+}
+
+func TestVolgaExitSingleRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		r := exitTestRelay(func(req *http.Request) (*http.Response, error) {
+			req.Body.Close()
+			calls++
+			return exitReply(413, ""), nil
+		})
+		defer r.Stop()
+		if err := r.deliverRecords([][]byte{{1}}); !errors.Is(err, errExitOversize) || calls != 1 || r.stats.Unconfirmed.Load() != 1 {
+			t.Fatal("single failed record should be counted once")
+		}
+		if err := r.Send(make([]byte, 65536)); !errors.Is(err, transport.ErrRecordTooLarge) {
+			t.Fatal("record length would overflow")
+		}
+	})
+}
+
+func TestVolgaExitPartialSplit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		r := exitTestRelay(func(req *http.Request) (*http.Response, error) {
+			req.Body.Close()
+			calls++
+			switch calls {
+			case 1, 2:
+				return exitReply(413, ""), nil
+			case 3:
+				return exitReply(204, ""), nil
+			default:
+				return exitReply(429, "60"), nil
+			}
+		})
+		defer r.Stop()
+		err := r.deliverRecords([][]byte{{1}, {2}, {3}, {4}})
+		if err == nil || calls != 4 || r.stats.PacketsSent.Load() != 1 || r.stats.Unconfirmed.Load() != 3 || !r.config.exitPacer.paused() {
+			t.Fatalf("partial split lost count or retried during a pause, calls=%d", calls)
 		}
 	})
 }

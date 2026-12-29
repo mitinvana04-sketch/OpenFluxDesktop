@@ -1,68 +1,63 @@
-# Standalone OpenFlux L4 exit · DNS and Volga
+# OpenFlux · standalone L4 exit v5
 
-A phone may send DNS packets to a private resolver that only works on its original network. The L4 exit normally dials that same address from the server. With this build the operator can map **an explicit list of private IPv4 addresses on UDP/TCP port 53** to one reachable DNS server. The client still sees replies from the original endpoint.
+This build preserves the client protocol and the pinned core. Changes apply to the standalone exit. The desktop app's built-in executable and its downloads remain separate.
+
+## Windows 11 x64
+
+1. Отключи OpenFlux на телефоне. Останови старый сервер в CMD через Ctrl+C. Сохрани прежние файлы для отката.
+2. Положи `Start-OpenFlux-v5.cmd` и `openflux-exit-v5-windows-amd64.exe` рядом с `secret.txt`, `yandex_cookies.txt` и `document.txt` действующего профиля. Если последнего файла нет, скрипт запросит ссылку на документ и сохранит её локально.
+3. Запусти `Start-OpenFlux-v5.cmd`. Проверка Windows запрашивает адрес docs.yandex.ru по TCP/53 у каждого из двух серверов Яндекс DNS. Если оба результата `[DNS-CHECK]` показывают `FAILED`, проверь доступность DNS с ПК. Проверка носит справочный характер. Запуск продолжается и при ошибке.
+4. Дождись `[VOLGA] exit profile` и успешного входа. На одном телефоне подключи прежний профиль, открой https://example.org и проверь результат в браузере. После отключения подожди пять секунд перед повторным подключением.
+5. Если сайт не открывается, сравни строки `[EXIT-DNS]`, `[EXIT-TCP]` и `[VOLGA-STATS]` за одну минуту. Рост `replies` и `down_bytes` подтверждает передачу в стек туннеля на ПК. Получение этих данных на телефоне проверяется отдельно. Полный журнал, ключ, QR-код, ссылку и cookies оставь у себя.
+
+Скрипт включает Яндекс DNS Базовый для процесса сервера и всех обычных запросов IPv4 на порт 53 из туннеля. Участок от сервера до резолвера использует DNS по TCP без шифрования. Яндекс видит запрашиваемые имена. Настройки Windows и Android сохраняются. Защищённый DNS в браузере или ОС может идти отдельно. Для отката останови v5 через Ctrl+C и запусти старый CMD.
 
 ## Build from this fork
 
-Use Git, Bash (Git Bash on Windows), tar and Go matching the version in `OpenFlux/go.mod` or newer. From the repository root run
+Use Git, Bash, tar and the Go version in `OpenFlux/go.mod` or newer. From the repository root run
 
 ```bash
 git submodule update --init OpenFlux
 bash scripts/build-exit.sh windows amd64
+cp build/server/openflux-exit-windows-amd64.exe openflux-exit-v5-windows-amd64.exe
+cp server/Start-OpenFlux-v5.cmd .
 ```
 
-The script exports the pinned commit into a temporary directory, applies `server/core.patch`, copies the Go files, runs local DNS, HTTPS and relay tests and writes `build/server/openflux-exit-windows-amd64.exe`. It leaves both submodules alone. Use `linux amd64` to build for a Linux host. The standard desktop build and upstream downloads do not include this option.
+The script exports the pinned commit to a temporary directory, applies `server/core.patch`, copies the Go files, tests DNS, L4 streams, HTTPS, Session and the relay, then builds the executable. It leaves the submodules untouched. Use `linux amd64` for a Linux exit. Keep private runtime files outside the checkout.
+
+For the slower offline loss test run `OPENFLUX_TEST_RELAY=1 bash scripts/build-exit.sh windows amd64`. It serves 60,395 deterministic bytes over HTTPS on loopback. A local HTTP transport on the return path enforces a synthetic 4096-byte body limit, returns one 429 and loses one data submission. The test checks the entire response, split and retry counters, the unconfirmed record count and TCP retransmission. The test adapter is excluded from the executable.
+
+## Resolver choices
+
+DNS redirection is opt-in and requires `--role=exit --mode=l4`. Existing external profiles can continue to use their normal DNS destinations by omitting the new flags.
+
+* `--exit-dns-yandex` routes all tunneled IPv4 UDP and TCP port 53 traffic to Yandex DNS Basic over TCP. It also sets the process resolver for core lookups. The primary is 77.88.8.8 and the backup is 77.88.8.1. The backup is tried on a failed TCP dial. A DNS error or a timeout after connecting does not trigger a replay. Process bootstrap uses the literal addresses directly. Client TCP dials follow the configured upstream proxy policy. The launcher clears `OPENFLUX_DNS` only within its own process tree. The flag conflicts with that variable and with the two flags below.
+* `--exit-dns-map=10.1.2.3+192.168.3.2,192.168.1.1` maps only listed private IPv4 addresses on port 53. Replace these examples with the phone's resolver addresses before the comma and one reachable resolver after it. One address before the comma also works. Unlisted resolvers keep their original destination.
+* Add `--exit-dns-tcp` to an explicit map to forward UDP DNS questions over TCP. Test a resolver from Windows with `Resolve-DnsName example.org -Server 77.88.8.8 -Type A -TcpOnly -DnsOnly`.
+
+For UDP questions forwarded over TCP, each upstream exchange has a three-second budget. Errors return SERVFAIL for valid queries. Replies over the UDP limit (512 bytes by default, up to 1232 with EDNS) set TC for a TCP retry. The phone still sees its original DNS endpoint. These options leave DNS over TLS/HTTPS, physical network settings and system routes unchanged. A VPN on the host can affect reachability.
+
+## Return traffic and Session
+
+A clean TCP EOF closes only the corresponding write side where supported. The opposite direction can drain, with a 90-second idle check after half-close. Hard errors and tunnel shutdown close both endpoints. The server continues to use L4 TCP and UDP.
+
+An exit serves one negotiated client at a time. With `--exit-protect-active` and `--negotiate`, accepted inbound IPv4 traffic defers new replacement offers for five seconds. Keepalives do not extend the interval. An offer already made can finish normally. This optional setting leaves authentication intact.
 
 ## Volga on the exit
 
-The native `vyandex` exit in this standalone build declares a tunnel MTU of 1280 bytes. With `--negotiate`, the Session uses a 1536-byte budget when grouping packets. The relay uses one worker per exit transport and queues up to 64 records. It groups up to eight small records in one HTTP POST if they fit within 1536 bytes including the length fields. Small packets can still share a record. The phone retains its own MTU. No physical adapter settings change.
+The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target at most 1536 bytes before encryption, even with a larger batch override. A single packet can travel alone. Leave MTU and batching overrides unset for the tested defaults. The exit uses one worker and an eight-record queue. While waiting to send, it can group up to eight independent records within 4608 framed bytes before Base64 and JSON. These are local budgets. The service's actual limits are unknown.
 
-These defaults reduce the risk of HTTP 413 at the cost of more requests per byte. A single oversized packet can still go alone. The HTTP body includes additional encoding and metadata. The 1536-byte budget does not guarantee a given HTTP size. The test ceiling of 4096 bytes is synthetic. A 413 reports the serialized body size and record count. Existing `OPENFLUX_BATCH_BYTES` and `OPENFLUX_TUNNEL_MTU` settings take precedence. Clear custom overrides to use the defaults.
+* POSTs start at least 500 ms apart. HTTP 429 pauses sending for the longer of Retry-After (seconds or HTTP date) and exponential backoff from two seconds to one minute. At most two retries reuse the same request and operation IDs, each only for a pause of at most five seconds. Longer pauses still apply to subsequent traffic. The rate recovers gradually. Allow the worker to wait.
+* HTTP 413 splits a rejected group in order at whole-record boundaries. Subsequent grouping falls back to 1536 framed bytes. A single rejected record is counted as unconfirmed. Ambiguous network errors never trigger automatic replay by the worker.
+* A saturated queue waits up to 500 ms for space before reporting a failed enqueue to the sender. Outer layers can retry. Throughput may remain low under service limits.
 
-Outgoing relay requests start at least 250 ms apart. This local limit trades throughput for fewer requests, and does not guarantee a service quota. An HTTP 429 pauses the queue. The exit honors `Retry-After` in seconds or HTTP date form and uses exponential backoff from two seconds to one minute as a minimum. A longer server-specified delay takes precedence. An explicitly rejected POST is retried once with the same operation IDs only for a pause of at most five seconds. Network timeouts and 413 responses are never replayed by this policy. After a successful request the send rate recovers gradually. The Android app and its own outgoing requests are unchanged.
+## Reading the counters
 
-Look for `[VOLGA] exit profile` at startup. When a running tunnel changes MTU it logs `[TUNNEL] MTU`. The client and exit still need the same document, matching keys and valid access to the document. Reconnect the phone after restarting the exit.
-
-## Competing sessions
-
-One negotiated exit serves a single client at a time. If the log repeatedly says `a new client took over the session`, close extra instances using the profile. A reconnect can also produce this message. Give simultaneous clients separate exits, documents and keys.
-
-With `--role=exit --negotiate`, optionally add `--exit-protect-active` to defer new replacement offers while the current client is sending IPv4 data. Each accepted IPv4 packet extends this interval to five seconds. Keepalives, rejected packets and outgoing traffic do not extend it. A handshake already offered can finish normally. After stopping an active client, allow five seconds before reconnecting. The default stays off. This option does not change peer authentication, prevent a replacement during idle time or enable multiple simultaneous clients.
-
-## Configure DNS on an exit
-
-1. Check the DNS address in the client log and confirm unanswered requests to that address on the exit. Check the intended resolver from the exit host with `nslookup example.org 192.168.1.1`. Substitute your own trusted resolver. It will receive the mapped queries.
-2. Stop the old exit. Use the new executable with the same profile settings and add one argument as in the example below. The address before the comma is the original destination. The address after it is the resolver reachable from the exit. All addresses below are examples.
-
-   ```text
-   --exit-dns-map=10.1.2.3,192.168.1.1
-   ```
-
-   If the phone uses different DNS addresses across networks, join only those observed addresses with `+`. The same process can then serve both. A different private resolver stays on its normal route and logs an occasional `[EXIT-DNS] unmapped private resolver` notice. The exit never adds it automatically.
-
-   ```text
-   --exit-dns-map=10.1.2.3+192.168.3.2,192.168.1.1
-   ```
-
-3. If mapped UDP requests keep going unanswered, test the chosen resolver over TCP from the exit host. On Windows, use `Resolve-DnsName example.org -Server 192.168.1.1 -TcpOnly -DnsOnly`. If it works, add `--exit-dns-tcp` alongside `--exit-dns-map`. The client continues to use UDP. The exit sends each mapped UDP question in a separate DNS-over-TCP exchange on port 53. DNS on this hop is unencrypted. Only use a resolver you trust. No alternate provider is selected automatically.
-4. Check for `udp-via-tcp=true` when TCP forwarding is enabled. In `[EXIT-DNS] mapped UDP`, `sent` counts questions written upstream and `replies` counts responses written back to the tunnel. In TCP forwarding mode, `failed` counts local errors and `truncated` counts replies with the TC bit. Outbound TCP exchanges have a three-second budget. Errors return SERVFAIL for valid queries. Replies above the UDP limit (512 bytes by default, up to 1232 with EDNS) set TC so the client can retry over TCP. Verify an actual page load. Keep debug logs private.
-5. The native Volga exit shows `sent_bytes` and `recv_bytes` for each five-second interval without `-dd`. The counters refer to relay traffic, including protocol overhead. With detailed debugging the rates are rounded down to whole KB/s. The statistics line shows failed submissions over the last five seconds in `fail`. It also gives the cumulative HTTP 413 count and HTTP client errors. In detailed mode a previous HTTP status can remain visible after recovery. Compare successive values of `total_429`, `recovered_429` and `queue_full` for rate limits, successful retries and full-queue events. A recovered 429 adds to the first two counters without counting as a failed submission.
-6. Omit `--exit-dns-tcp` to restore UDP forwarding. To disable the mapping entirely, omit both flags. Review the list before the comma if the phone starts using another private resolver.
-
-The option requires `--role=exit --mode=l4`. Without this option, DNS destination mapping stays off. Other destinations, DNS over TLS/HTTPS and the host’s DNS settings are unaffected by the mapping. The existing upstream proxy policy and OS routes still apply. A VPN on the exit host can change resolver reachability.
-
-## Запуск в Windows
-
-Сборка из корня репозитория в Git Bash описана выше. Скопируй `openflux-exit-windows-amd64.exe` в папку старого сервера. Останови старый процесс. В своей команде PowerShell замени имя программы и добавь аргумент `--exit-dns-map=10.1.2.3,192.168.1.1`. Подставь свои адреса из журнала телефона и из проверки DNS на сервере. Сохрани ключ и ссылку действующего профиля.
-
-При смене сети телефон может использовать другой DNS. Чтобы обслуживать обе сети без перезапуска, перечисли нужные частные адреса через `+` до запятой. После запятой оставь один адрес выбранного резолвера. Пример для двух сетей — `--exit-dns-map=10.1.2.3+192.168.3.2,192.168.1.1`. Перенаправление применяется только к указанным адресам на порту 53. Для другого частного адреса появится предупреждение `unmapped private resolver`, его маршрут сохранится.
-
-Для `--transport=vyandex --negotiate` сервер автоматически предлагает MTU 1280 и ограничивает размер группы пакетов до 1536 байт. Volga объединяет до восьми небольших записей, если они помещаются в 1536 байт с учётом полей длины. Запросы к сервису выполняются по одному, с интервалом от 250 мс. Это ограничивает скорость, особенно на больших страницах. Точный предел сервиса неизвестен. При HTTP 413 журнал покажет размер запроса. Для ссылки на документ можно использовать `--url-file=.\document.txt`. Сохрани в этом файле ссылку из профиля без кавычек, в кодировке UTF-8.
-
-При HTTP 429 сервер выдерживает паузу `Retry-After`. При последовательных отказах минимальная пауза увеличивается с 2 до 60 секунд. Если сервис указал более долгую паузу, она сохраняется. При паузе не больше 5 секунд сервер один раз повторяет явно отклонённый запрос. При сетевой ошибке или HTTP 413 повтора нет. Поле `total_429` считает отказы, `recovered_429` — успешные повторы, `queue_full` — попытки отправить запись в заполненную очередь. Сравни значения за несколько интервалов. Не перезапускай процесс во время паузы.
-
-Если `sent` растёт, а `replies` остаётся нулевым, проверь выбранный DNS по TCP командой `Resolve-DnsName example.org -Server 192.168.1.1 -TcpOnly -DnsOnly`. Замени адрес на свой. Если ответ приходит, добавь к команде сервера `--exit-dns-tcp` вместе с `--exit-dns-map`. Телефон продолжит отправлять запросы по UDP, а сервер передаст их по TCP на порт 53 выбранного DNS. Этот участок не шифруется. Выбранный сервер DNS видит запрашиваемые имена. Автоматического переключения на другого провайдера нет.
-
-При запуске проверь строки `[VOLGA] exit profile` и `udp-via-tcp=true`. В строке `[EXIT-DNS] mapped UDP` поля `sent` и `replies` показывают число запросов к выбранному DNS и ответов, переданных обратно в стек туннеля. Рост `replies` сам по себе не подтверждает доставку на телефон. В режиме TCP поле `failed` учитывает локальные ошибки, а `truncated` — ответы, которые клиент может повторно запросить по TCP. По умолчанию в строке `[VOLGA-STATS]` поля `sent_bytes`, `recv_bytes` и `fail` относятся к последним пяти секундам. Учтены и служебные данные. Поля `total_413` и `request_errors` накапливаются с запуска. В подробном журнале (`-dd`) показаны округлённые скорости и последний неожиданный код HTTP в `last_bad_status`.
-
-Не публикуй полный журнал, в нём могут быть ссылки на документы. Для отката запусти прежнюю команду. Если приложение сменит DNS после переключения сети, проверь список перед запятой в параметре. Изменения системных маршрутов, DNS Windows и настроек телефона не требуются.
+| Log | Meaning |
+| --- | --- |
+| `[EXIT-DNS]` | `sent` counts UDP questions written upstream. `replies` counts valid upstream responses handed to the tunnel. `failed` and `truncated` track errors and TC responses in TCP forwarding mode. |
+| `[EXIT-TCP]` | `opened` counts successful connections, including `dns_tcp` on port 53. `up_bytes` and `down_bytes` count bytes written to the next socket. Check `dial_fail`, `copy_fail`, `retrans` and `udp_limit` for connection errors, retransmissions and UDP flow saturation. |
+| `[VOLGA-STATS]` | The first four fields cover five seconds. Bytes include overhead. `posts` counts accepted submissions and `fail` counts failed worker groups. Other counters accumulate except the current `queued` depth. |
+| `total_429`, `recovered_429` | Rejections and successful retries. Multiple rejections can belong to a single POST. |
+| `total_413`, `split_413`, `unconfirmed` | Oversize responses, group splits and records lacking confirmation after delivery errors. A record can carry several IP packets. |
+| `waits`, `queue_full`, `request_errors` | Enqueue waits, failed enqueue attempts and HTTP client errors. None measures end-to-end packet loss directly. |

@@ -68,7 +68,7 @@ func (s *exitDNSStats) serveTCP(local net.Conn, target string) {
 func (s *exitDNSStats) exchangeTCP(target string, query []byte) ([]byte, error) {
 	const budget = 3 * time.Second
 	deadline := time.Now().Add(budget)
-	c, err := dialExitTCPTimeout(target, budget)
+	c, err := dialMappedTCP(target, budget)
 	if err != nil {
 		return nil, errors.New("connect")
 	}

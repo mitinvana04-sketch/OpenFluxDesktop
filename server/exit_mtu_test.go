@@ -33,6 +33,13 @@ func (d localHTTPSDialer) DialContext(ctx context.Context, network, _ string) (n
 }
 
 func TestVolgaExitHTTPS(t *testing.T) {
+	data := make([]byte, 128*1024)
+	rand.New(rand.NewSource(42)).Read(data)
+	runVolgaExitHTTPS(t, nil, data, data, 10*time.Second)
+}
+
+func runVolgaExitHTTPS(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVolgaTransport) transport.Transport, upload, download []byte, timeout time.Duration) uint64 {
+	t.Helper()
 	for _, k := range []string{"OPENFLUX_TUNNEL_MTU", "OPENFLUX_BATCH_BYTES", "OPENFLUX_STRICT_PROXY", "OPENFLUX_EXIT_SOCKS5"} {
 		t.Setenv(k, "")
 	}
@@ -54,7 +61,12 @@ func TestVolgaExitHTTPS(t *testing.T) {
 		return s
 	}
 	clientSession := start(a, false)
-	exitSession := start(&volgaExitPipe{b, profile, profile}, true)
+	pipe := &volgaExitPipe{b, profile, profile}
+	var reverse transport.Transport = pipe
+	if wrap != nil {
+		reverse = wrap(pipe, profile)
+	}
+	exitSession := start(reverse, true)
 	errs := make(chan error, 2)
 	go func() { errs <- clientSession.Start() }()
 	go func() { errs <- exitSession.Start() }()
@@ -80,31 +92,30 @@ func TestVolgaExitHTTPS(t *testing.T) {
 		t.Fatalf("unexpected client/exit MTU %d/%d", client.tunnelEP.MTU(), exit.tunnelEP.MTU())
 	}
 
-	data := make([]byte, 128*1024)
-	rand.New(rand.NewSource(42)).Read(data)
 	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		input, err := io.ReadAll(r.Body)
-		if err != nil || !bytes.Equal(input, data) {
+		if err != nil || !bytes.Equal(input, upload) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_, _ = w.Write(input)
+		_, _ = w.Write(download)
 	}))
 	defer web.Close()
 	old := exitUpstream.Swap(&upstreamDialer{d: localHTTPSDialer(web.Listener.Addr().String())})
 	defer exitUpstream.Store(old)
 	browser := web.Client()
-	browser.Timeout = 10 * time.Second
+	browser.Timeout = timeout
 	browser.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
 		return client.DialTCP("192.0.2.1:443")
 	}
-	resp, err := browser.Post(web.URL, "application/octet-stream", bytes.NewReader(data))
+	resp, err := browser.Post(web.URL, "application/octet-stream", bytes.NewReader(upload))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	got, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, data) {
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, download) {
 		t.Fatalf("status %d, received %d bytes: %v", resp.StatusCode, len(got), err)
 	}
+	return exit.gvisorStack.Stats().TCP.Retransmits.Value()
 }

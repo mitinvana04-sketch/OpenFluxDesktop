@@ -71,11 +71,22 @@ func TestExitDNSRoundTrip(t *testing.T) {
 	t.Setenv("OPENFLUX_EXIT_SOCKS5", "")
 	old := exitDNS.Load()
 	t.Cleanup(func() { exitDNS.Store(old) })
-	for _, proto := range []string{"udp", "tcp", "udp-via-tcp"} {
+	for _, proto := range []string{"udp", "tcp", "udp-via-tcp", "yandex-udp", "yandex-tcp"} {
 		t.Run(proto, func(t *testing.T) {
-			const dest = "10.1.2.3:53"
+			dest := "10.1.2.3:53"
 			if err := SetExitDNSMap("10.1.2.3+192.168.3.2,172.16.0.2", proto == "udp-via-tcp"); err != nil {
 				t.Fatal(err)
+			}
+			if proto == "yandex-udp" || proto == "yandex-tcp" {
+				oldResolver := net.DefaultResolver
+				defer func() { net.DefaultResolver = oldResolver }()
+				EnableYandexDNS()
+				dest = "8.8.4.4:53"
+				if proto == "yandex-udp" {
+					proto = "udp-via-tcp"
+				} else {
+					proto = "tcp"
+				}
 			}
 			// Only replace the target with the ephemeral local test port.
 			useLocalTarget := func(addr string) {
