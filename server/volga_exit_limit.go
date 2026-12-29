@@ -1,0 +1,140 @@
+package yandex
+
+import (
+	"context"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/utils"
+)
+
+// This is a conservative local ceiling. The provider may require a longer pause.
+const volgaMinInterval = 250 * time.Millisecond
+
+// All incarnations of the one exit worker share the same schedule, including
+// across cookie refreshes. The lock is never held while waiting or doing I/O.
+type volgaExitPacer struct {
+	mu      sync.Mutex
+	next    time.Time
+	gap     time.Duration
+	backoff time.Duration
+}
+
+func (p *volgaExitPacer) wait(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p.mu.Lock()
+		now := time.Now()
+		wait := p.next.Sub(now)
+		if wait <= 0 {
+			p.next = now.Add(max(p.gap, volgaMinInterval))
+			p.mu.Unlock()
+			return nil
+		}
+		p.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// Retry-After can be an integer number of seconds or an HTTP date.
+// Saturate large delays instead of wrapping them into the past.
+func volgaRetryAfter(value string, now time.Time) time.Duration {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+		if n > uint64(math.MaxInt64/int64(time.Second)) {
+			return math.MaxInt64
+		}
+		return time.Duration(n) * time.Second
+	} else if e, ok := err.(*strconv.NumError); ok && e.Err == strconv.ErrRange {
+		return math.MaxInt64
+	}
+	if at, err := http.ParseTime(v); err == nil {
+		return max(0, at.Sub(now))
+	}
+	return 0
+}
+
+func (p *volgaExitPacer) rejected(header string) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.gap = min(2*time.Second, 2*max(p.gap, volgaMinInterval))
+	p.backoff = min(time.Minute, max(2*time.Second, 2*p.backoff))
+	delay := max(p.backoff, volgaRetryAfter(header, now))
+	p.next = now.Add(delay)
+	return delay
+}
+
+func (p *volgaExitPacer) accepted() {
+	p.mu.Lock()
+	// A single success should not immediately restore the original rate.
+	p.backoff = 0
+	p.gap = max(volgaMinInterval, p.gap-10*time.Millisecond)
+	p.mu.Unlock()
+}
+
+// Only an explicit rejection may be tried again once. Reuse the exact
+// operation IDs and bytes. Never replay a timeout or ambiguous network error.
+func (r *relayClient) postRelay(client *http.Client, req *http.Request) (*http.Response, error) {
+	p := r.config.exitPacer
+	if p == nil {
+		return client.Do(req)
+	}
+	for attempt := 0; ; attempt++ {
+		if err := p.wait(req.Context()); err != nil {
+			if attempt == 0 && req.Body != nil {
+				req.Body.Close()
+			}
+			return nil, err
+		}
+		// Client.Do may add cookies to the request. Start each attempt with
+		// the original headers so the client's jar is applied only once.
+		current := req.Clone(req.Context())
+		if attempt > 0 {
+			var err error
+			current.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+		resp, err := client.Do(current)
+		if err != nil {
+			return resp, err
+		}
+		switch resp.StatusCode {
+		case http.StatusNoContent, http.StatusOK:
+			p.accepted()
+			if attempt > 0 {
+				r.stats.Recovered429.Add(1)
+			}
+		case http.StatusTooManyRequests:
+			r.stats.HTTP429.Add(1)
+			r.stats.LastBadStatus.Store(http.StatusTooManyRequests)
+			delay := p.rejected(resp.Header.Get("Retry-After"))
+			retry := attempt == 0 && req.GetBody != nil && delay <= 5*time.Second
+			utils.Infof("[VOLGA] HTTP 429: pause=%v retry_once=%t", delay, retry)
+			if retry {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				continue
+			}
+		}
+		return resp, nil
+	}
+}

@@ -28,7 +28,7 @@ git -C "$core" -c core.autocrlf=false archive "$pin" | tar -xf - -C "$tmp"
   cd "$tmp"
   git apply --no-index --whitespace=error-all "$root/server/core.patch"
   cp "$root"/server/exit_dns*.go "$root/server/exit_mtu_test.go" tunnel/
-  cp "$root/server/volga_exit.go" "$root/server/volga_exit_test.go" transport/yandex/
+  cp "$root"/server/volga_exit*.go transport/yandex/
   cp "$root/server/volga_registry_test.go" transport/registry/
   export CGO_ENABLED=0
   unset GOOS GOARCH

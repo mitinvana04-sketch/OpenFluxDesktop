@@ -32,8 +32,8 @@ func TestVolgaExitBurst(t *testing.T) {
 	t.Setenv("OPENFLUX_BATCH_COUNT", "")
 	t.Setenv("OPENFLUX_BATCH_LINGER_MS", "")
 	carrier := NewVolgaExit("https://example.invalid", transport.DefaultConfig())
-	if carrier.config.BatchSize != 1 {
-		t.Fatal("relay would combine multiple records")
+	if carrier.config.WorkerCount != 1 || carrier.config.BatchMaxBytes != 1536 {
+		t.Fatal("unexpected exit limits")
 	}
 	var shared atomic.Pointer[volgaAuth]
 	shared.Store(&volgaAuth{Token: "test", RequestPath: "p"})
@@ -89,7 +89,7 @@ func TestVolgaExitBurst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(6 * time.Second)
 	sizes := []int{}
 	for len(want) > 0 {
 		select {

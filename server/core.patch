@@ -136,21 +136,52 @@
  		} else {
 --- a/transport/yandex/vyandex.go
 +++ b/transport/yandex/vyandex.go
-@@ -151,4 +151,7 @@
+@@ -27,4 +27,5 @@
+ 
+ type VolgaConfig struct {
++	exitPacer           *volgaExitPacer
+ 	MaxIdleConnsPerHost int
+ 	MaxIdleConns        int
+@@ -151,4 +152,9 @@
  	HTTPReqsSent      atomic.Uint64
  	HTTPReqsFailed    atomic.Uint64
 +	LastBadStatus     atomic.Uint32
 +	HTTP413           atomic.Uint64
++	HTTP429           atomic.Uint64
++	Recovered429      atomic.Uint64
 +	HTTPDoErrors      atomic.Uint64
  	WSReconnects      atomic.Uint64
  	QueueDrops        atomic.Uint64
-@@ -889,4 +892,5 @@
- 	resp, err := client.Do(req)
+@@ -724,6 +730,16 @@
+ 				return
+ 			}
++			cost := len(pkt)
++			if r.config.exitPacer != nil {
++				// Include the two-byte length prefix. Never make an existing
++				// batch too large by appending one more record.
++				cost += 2
++				if len(batch) > 0 && totalBytes+cost > r.config.BatchMaxBytes {
++					timer.Stop()
++					flush()
++				}
++			}
+ 			batch = append(batch, pkt)
+-			totalBytes += len(pkt)
++			totalBytes += cost
+ 
+ 			if len(batch) >= r.config.BatchSize || totalBytes >= r.config.BatchMaxBytes {
+@@ -887,6 +903,9 @@
+ 		client.Jar = auth.Session.Jar
+ 	}
+-	resp, err := client.Do(req)
++	resp, err := r.postRelay(&client, req)
  	if err != nil {
-+		r.stats.HTTPDoErrors.Add(1)
++		if r.ctx.Err() == nil {
++			r.stats.HTTPDoErrors.Add(1)
++		}
  		return err
  	}
-@@ -894,7 +898,18 @@
+@@ -894,7 +913,18 @@
  	io.Copy(io.Discard, resp.Body)
  
 +	if resp.StatusCode != 204 && resp.StatusCode != 200 {
@@ -169,24 +200,19 @@
 +	}
  	if resp.StatusCode != 204 && resp.StatusCode != 200 {
  		return fmt.Errorf("status %d", resp.StatusCode)
-@@ -1252,4 +1267,5 @@
- type YandexVolgaTransport struct {
- 	*transport.BaseTransport
-+	exitProfile bool
- 
- 	docURL string
-@@ -1462,5 +1478,5 @@
+@@ -1462,5 +1492,5 @@
  			batched := t.stats.PacketsBatched.Load()
  
 -			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d",
-+			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d",
++			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d total_429=%d recovered_429=%d queue_full=%d",
  				(sent-lastSent)/5, (bytes-lastBytes)/5/1024,
  				(httpReqs-lastHTTP)/5, failed-lastFailed,
-@@ -1468,5 +1484,6 @@
+@@ -1468,5 +1498,7 @@
  				float64(batched-lastBatched)/float64(maxU64(batches-lastBatches, 1)),
  				(recv-lastRecv)/5, (recvBytes-lastRecvBytes)/5/1024,
 -				t.stats.WorkerBusy.Load(), t.config.WorkerCount)
 +				t.stats.WorkerBusy.Load(), t.config.WorkerCount,
-+				t.stats.LastBadStatus.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load())
++				t.stats.LastBadStatus.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load(),
++				t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.QueueDrops.Load())
  
  			lastSent, lastBytes = sent, bytes
