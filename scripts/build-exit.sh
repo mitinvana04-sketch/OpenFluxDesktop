@@ -28,11 +28,12 @@ git -C "$core" -c core.autocrlf=false archive "$pin" | tar -xf - -C "$tmp"
   cd "$tmp"
   git apply --no-index --whitespace=error-all "$root/server/core.patch"
   cp "$root"/server/exit_dns*.go "$root/server/exit_mtu_test.go" tunnel/
+  cp "$root/server/exit_session_test.go" transport/
   cp "$root"/server/volga_exit*.go transport/yandex/
   cp "$root/server/volga_registry_test.go" transport/registry/
   export CGO_ENABLED=0
   unset GOOS GOARCH
-  go test -mod=readonly -buildvcs=false -count=1 -run '^(TestExitDNS|TestVolgaExit)' ./tunnel ./transport/yandex ./transport/registry
+  go test -mod=readonly -buildvcs=false -count=1 -run '^(TestExitDNS|TestVolgaExit|TestExitProtectActive)' ./transport ./tunnel ./transport/yandex ./transport/registry
   GOOS="$os" GOARCH="$arch" go build -mod=readonly -buildvcs=false -trimpath -ldflags '-s -w' -o "$out/$name" .
 )
 echo "Built $out/$name (OpenFlux $pin)"

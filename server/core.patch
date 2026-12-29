@@ -1,25 +1,31 @@
 --- a/main.go
 +++ b/main.go
-@@ -332,4 +332,6 @@
+@@ -332,4 +332,7 @@
  	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
  	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
++	exitProtectActive := flag.Bool("exit-protect-active", false, "Defer new client handshakes for 5s after accepted IPv4 traffic on a negotiated exit")
 +	exitDNSTCP := flag.Bool("exit-dns-tcp", false, "Send mapped UDP DNS questions to the selected resolver over TCP")
 +	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: map listed private DNS addresses to one resolver on UDP/TCP 53")
  	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
  	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
-@@ -426,4 +428,9 @@
+@@ -426,4 +429,11 @@
                                 WinDivert.dll + WinDivert64.sys beside the core.
    -m, --mode=l4                Stream proxy (TCP termination + re-dial).
 +      --exit-dns-map=<private-ip>[+<private-ip>...],<resolver-ip>
 +                               L4 exit only. Map UDP/TCP port 53 for the
 +                               listed private IPv4 addresses. Off by default.
++      --exit-protect-active    Defer new client handshakes while receiving
++                               IPv4 data or for 5s after it. Requires --negotiate.
 +      --exit-dns-tcp           Use TCP to the mapped DNS resolver for UDP
 +                               queries. Requires --exit-dns-map.
    -l, --local-ip=<ip>          Egress IP for SNAT. Auto-detected.
  
-@@ -721,4 +728,17 @@
+@@ -721,4 +731,20 @@
  	}
  
++	if *exitProtectActive && (*role != roleExit || !*negotiate) {
++		log.Fatal("--exit-protect-active requires --role=exit --negotiate")
++	}
 +	if *exitDNSTCP && *exitDNSMap == "" {
 +		log.Fatal("--exit-dns-tcp requires --exit-dns-map")
 +	}
@@ -35,6 +41,15 @@
 +
  	if *codec != codecBatched && *codec != codecLegacy {
  		log.Fatalf("--codec: unknown value %q (want batched|legacy)", *codec)
+@@ -1011,4 +1037,8 @@
+ 			log.Fatal(err)
+ 		}
++		if *exitProtectActive {
++			sess.ProtectActiveExit()
++			log.Printf("[SESSION] exit protection enabled (5s after IPv4 traffic)")
++		}
+ 		if classicCompat {
+ 			sess.SetClassic(*codec)
 --- a/tunnel/tunnel.go
 +++ b/tunnel/tunnel.go
 @@ -63,5 +63,5 @@
@@ -222,3 +237,59 @@
 +				t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.QueueDrops.Load())
  
  			lastSent, lastBytes = sent, bytes
+--- a/transport/session.go
++++ b/transport/session.go
+@@ -41,4 +41,6 @@
+ 	noPong            bool
+ 
++	protectActive bool
++	lastIPv4      time.Time // last accepted data from this peer, excluding keepalives
+ 	candidate     *candidatePeer
+ 	candidateLast time.Time
+@@ -794,4 +796,5 @@
+ 
+ func (s *Session) resetLocked() {
++	s.lastIPv4 = time.Time{}
+ 	s.ready = false
+ 	s.peer = [32]byte{}
+@@ -1520,4 +1523,12 @@
+ }
+ 
++// ProtectActiveExit gives an active client priority over a second process
++// using the same profile. A stopped client cannot renew the grace period.
++func (s *Session) ProtectActiveExit() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.protectActive = s.exit
++}
++
+ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
+ 	now := time.Now()
+@@ -1528,4 +1539,5 @@
+ 
+ 	if cand != nil && cand.sender == sender && env.Peer == cand.local {
++		s.lastIPv4 = time.Time{}
+ 		s.local = cand.local
+ 		s.peer = sender
+@@ -1558,4 +1570,13 @@
+ 		return
+ 	}
++	// Only defer a new offer. A candidate that already received an offer
++	// may have started sending data, so always complete the normal exchange.
++	if s.protectActive && now.Sub(s.lastIPv4) < 5*time.Second && (cand == nil || cand.sender != sender) {
++		s.mu.Unlock()
++		if utils.Throttled("exit.active-peer", 10*time.Second) {
++			utils.Infof("[SESSION] active client receiving priority, retry after 5s without IPv4 data. Check for another instance using this profile.")
++		}
++		return
++	}
+ 	if cand == nil || cand.sender != sender {
+ 		if now.Sub(s.candidateLast) < candidateInterval {
+@@ -1639,4 +1660,7 @@
+ 	}
+ 	link.lastHeard = time.Now()
++	if s.protectActive {
++		s.lastIPv4 = link.lastHeard
++	}
+ 	cb := s.dataCallback
+ 	s.mu.Unlock()

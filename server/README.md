@@ -23,6 +23,12 @@ Outgoing relay requests start at least 250 ms apart. This local limit trades thr
 
 Look for `[VOLGA] exit profile` at startup. When a running tunnel changes MTU it logs `[TUNNEL] MTU`. The client and exit still need the same document, matching keys and valid access to the document. Reconnect the phone after restarting the exit.
 
+## Competing sessions
+
+One negotiated exit serves a single client at a time. If the log repeatedly says `a new client took over the session`, close extra instances using the profile. A reconnect can also produce this message. Give simultaneous clients separate exits, documents and keys.
+
+With `--role=exit --negotiate`, optionally add `--exit-protect-active` to defer new replacement offers while the current client is sending IPv4 data. Each accepted IPv4 packet extends this interval to five seconds. Keepalives, rejected packets and outgoing traffic do not extend it. A handshake already offered can finish normally. After stopping an active client, allow five seconds before reconnecting. The default stays off. This option does not change peer authentication, prevent a replacement during idle time or enable multiple simultaneous clients.
+
 ## Configure DNS on an exit
 
 1. Check the DNS address in the client log and confirm unanswered requests to that address on the exit. Check the intended resolver from the exit host with `nslookup example.org 192.168.1.1`. Substitute your own trusted resolver. It will receive the mapped queries.
