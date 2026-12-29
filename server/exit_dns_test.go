@@ -13,6 +13,8 @@ func TestExitDNSMap(t *testing.T) {
 	old := exitDNS.Load()
 	t.Cleanup(func() { exitDNS.Store(old) })
 	for _, s := range []string{
+		"10.1.2.3+,1.1.1.1", "+10.1.2.3,1.1.1.1", "10.1.2.3+1.1.1.1,8.8.8.8",
+		"10.1.2.3+192.168.3.2,192.168.3.2", "10.1.2.3,192.168.3.2,1.1.1.1",
 		"missing", "8.8.8.8,1.1.1.1", "10.1.2.3,dns.example", "10.1.2.3,::1",
 		"10.1.2.3,0.0.0.0", "10.1.2.3,10.1.2.3", "10.1.2.3,1.1.1.1:54",
 	} {
@@ -35,11 +37,29 @@ func TestExitDNSMap(t *testing.T) {
 		"10.1.2.3:443": "10.1.2.3:443", "10.1.2.4:53": "10.1.2.4:53",
 		"1.1.1.1:53": "1.1.1.1:53",
 	} {
-		if got := exitDestination(addr); got != want {
+		if got, viaTCP := exitDestination(addr); got != want || viaTCP != (addr == src) {
 			t.Errorf("destination(%q) = %q, want %q", addr, got, want)
 		}
 	}
-	if err := SetExitDNSMap("", false); err != nil || exitDestination(src) != src {
+	if err := SetExitDNSMap("10.1.2.3+192.168.3.2,172.16.0.2", false); err != nil {
+		t.Fatal(err)
+	}
+	if SetExitDNSMap("10.1.2.3+bad,172.16.0.1", true) == nil {
+		t.Fatal("accepted invalid second IP")
+	}
+	for _, addr := range []string{src, "192.168.3.2:53", "192.168.3.2:443", "8.8.4.4:53", "192.168.3.4:53"} {
+		want := addr
+		if addr == src || addr == "192.168.3.2:53" {
+			want = "172.16.0.2:53"
+		}
+		if got, viaTCP := exitDestination(addr); got != want || viaTCP {
+			t.Errorf("after failed update %s became %s, TCP=%v", addr, got, viaTCP)
+		}
+	}
+	if err := SetExitDNSMap("", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, viaTCP := exitDestination(src); got != src || viaTCP {
 		t.Fatal("disabled map changed the destination")
 	}
 }
@@ -54,6 +74,15 @@ func TestExitDNSRoundTrip(t *testing.T) {
 	for _, proto := range []string{"udp", "tcp", "udp-via-tcp"} {
 		t.Run(proto, func(t *testing.T) {
 			const dest = "10.1.2.3:53"
+			if err := SetExitDNSMap("10.1.2.3+192.168.3.2,172.16.0.2", proto == "udp-via-tcp"); err != nil {
+				t.Fatal(err)
+			}
+			// Only replace the target with the ephemeral local test port.
+			useLocalTarget := func(addr string) {
+				cfg := *exitDNS.Load()
+				cfg.to = addr
+				exitDNS.Store(&cfg)
+			}
 			// A query for example.org and a response with the same ID.
 			q := []byte("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03org\x00\x00\x01\x00\x01")
 			r := bytes.Clone(q)
@@ -72,7 +101,7 @@ func TestExitDNSRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer s.Close()
-				exitDNS.Store(&exitDNSMap{from: dest, to: s.LocalAddr().String()})
+				useLocalTarget(s.LocalAddr().String())
 				go func() {
 					buf := make([]byte, 512)
 					n, addr, err := s.ReadFrom(buf)
@@ -92,7 +121,7 @@ func TestExitDNSRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer s.Close()
-				exitDNS.Store(&exitDNSMap{from: dest, to: s.Addr().String(), viaTCP: proto == "udp-via-tcp"})
+				useLocalTarget(s.Addr().String())
 				go func() {
 					c, err := s.Accept()
 					if err != nil {
@@ -141,5 +170,83 @@ func TestExitDNSRoundTrip(t *testing.T) {
 				t.Fatal("missing packet counters")
 			}
 		})
+	}
+}
+
+// Alternate both destinations in one session, including a return to the
+// original network. One resolver, no process restart or configuration swap.
+func TestExitDNSNetworkChange(t *testing.T) {
+	t.Setenv("OPENFLUX_STRICT_PROXY", "")
+	t.Setenv("OPENFLUX_EXIT_SOCKS5", "")
+	old := exitDNS.Load()
+	t.Cleanup(func() { exitDNS.Store(old) })
+	if err := SetExitDNSMap("10.1.2.3+192.168.3.2,172.16.0.2", true); err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	cfg := *exitDNS.Load()
+	cfg.to = resolver.Addr().String()
+	exitDNS.Store(&cfg)
+	deadline := time.Now().Add(5 * time.Second)
+	endpoints := []string{"192.168.3.2:53", "10.1.2.3:53", "192.168.3.2:53"}
+	go func() {
+		for range endpoints {
+			c, err := resolver.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetDeadline(deadline)
+			var prefix [2]byte
+			if _, err := io.ReadFull(c, prefix[:]); err != nil {
+				c.Close()
+				return
+			}
+			buf := make([]byte, int(binary.BigEndian.Uint16(prefix[:])))
+			if _, err := io.ReadFull(c, buf); err != nil || len(buf) < 12 {
+				c.Close()
+				return
+			}
+			buf[2], buf[3] = 0x81, 0x80
+			_, _ = c.Write(append(prefix[:], buf...))
+			c.Close()
+		}
+	}()
+	a, b := newTransportPair()
+	exit := NewTCPTunnelMode(b, true, ExitModeL4)
+	defer exit.Close()
+	client := NewTCPTunnelMode(a, false, ExitModeL4)
+	defer client.Close()
+	for i, addr := range endpoints {
+		conn, err := client.DialUDP(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(deadline)
+		request := testDNSQuestion()
+		request.ID += uint16(i)
+		q, err := request.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(q); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, 512)
+		n, err := conn.Read(data)
+		if err != nil {
+			t.Fatalf("step %d %s: %v", i, addr, err)
+		}
+		q[2], q[3] = 0x81, 0x80
+		if conn.RemoteAddr().String() != addr || !bytes.Equal(data[:n], q) {
+			t.Fatalf("wrong reply for %s", addr)
+		}
+	}
+	if exit.dnsUDP.sent.Load() != uint64(len(endpoints)) || exit.dnsUDP.failed.Load() != 0 {
+		t.Fatal("one or more queries missed the mapping")
 	}
 }

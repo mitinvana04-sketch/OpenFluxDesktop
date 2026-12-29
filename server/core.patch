@@ -4,15 +4,15 @@
  	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
  	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
 +	exitDNSTCP := flag.Bool("exit-dns-tcp", false, "Send mapped UDP DNS questions to the selected resolver over TCP")
-+	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: redirect one private DNS address (UDP/TCP 53) to a reachable resolver")
++	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: map listed private DNS addresses to one resolver on UDP/TCP 53")
  	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
  	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
 @@ -426,4 +428,9 @@
                                 WinDivert.dll + WinDivert64.sys beside the core.
    -m, --mode=l4                Stream proxy (TCP termination + re-dial).
-+      --exit-dns-map=<private-ip>,<resolver-ip>
-+                               L4 exit only. Map UDP/TCP port 53 for this
-+                               one private IPv4 address. Off by default.
++      --exit-dns-map=<private-ip>[+<private-ip>...],<resolver-ip>
++                               L4 exit only. Map UDP/TCP port 53 for the
++                               listed private IPv4 addresses. Off by default.
 +      --exit-dns-tcp           Use TCP to the mapped DNS resolver for UDP
 +                               queries. Requires --exit-dns-map.
    -l, --local-ip=<ip>          Egress IP for SNAT. Auto-detected.
@@ -47,17 +47,17 @@
 @@ -253,6 +253,15 @@
  	}
  	local := gonet.NewUDPConn(&wq, ep)
-+	if m := exitDNS.Load(); m != nil && m.from == dest && m.viaTCP {
++	target, viaTCP := exitDestination(dest)
++	if viaTCP {
 +		utils.SafeGo("exit.dns-tcp", func() {
 +			defer t.udpFlows.Add(-1)
 +			defer local.Close()
-+			t.dnsUDP.serveTCP(local, m.to)
++			t.dnsUDP.serveTCP(local, target)
 +		})
 +		return true
 +	}
  	noteUDPBypassesUpstream()
 -	remote, err := dialExitUDP(dest)
-+	target := exitDestination(dest)
 +	remote, err := dialExitUDP(target)
  	if err != nil {
  		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
@@ -73,27 +73,28 @@
 +				}
  			}
  		}
-@@ -313,5 +329,5 @@
+@@ -313,5 +329,6 @@
  
  	utils.SafeGo("exit.flow", func() {
 -		remote, err := dialExitTCP(dest)
-+		remote, err := dialExitTCP(exitDestination(dest))
++		target, _ := exitDestination(dest)
++		remote, err := dialExitTCP(target)
  		if err != nil {
  			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
-@@ -463,5 +479,5 @@
+@@ -463,12 +480,16 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
 +				t.tunnelEP.packetIn.Load()+t.tunnelEP.packetOut.Load(),
  				stats.TCP.CurrentConnected.Value(),
  				stats.TCP.CurrentEstablished.Value(),
-@@ -469,6 +485,10 @@
+ 				retrans, carrier.QueueWaits, carrier.SendRetries,
  			)
++			if t.isExitNode && exitDNS.Load() != nil {
++				utils.Infof("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
++					t.dnsUDP.sent.Load(), t.dnsUDP.received.Load(), t.dnsUDP.failed.Load(), t.dnsUDP.truncated.Load())
++			}
  			if utils.DebugEnabled() {
-+				if t.isExitNode && exitDNS.Load() != nil {
-+					utils.Debugf("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
-+						t.dnsUDP.sent.Load(), t.dnsUDP.received.Load(), t.dnsUDP.failed.Load(), t.dnsUDP.truncated.Load())
-+				}
  				tc := stats.TCP
 -				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-drops=%d",
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
@@ -200,14 +201,19 @@
 +	}
  	if resp.StatusCode != 204 && resp.StatusCode != 200 {
  		return fmt.Errorf("status %d", resp.StatusCode)
-@@ -1462,5 +1492,5 @@
+@@ -1462,5 +1492,10 @@
  			batched := t.stats.PacketsBatched.Load()
  
 -			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d",
++			if t.config.exitPacer != nil && !utils.DebugEnabled() {
++				utils.Infof("[VOLGA-STATS] last_5s sent_bytes=%d recv_bytes=%d fail=%d | total_429=%d recovered_429=%d total_413=%d request_errors=%d queue_full=%d",
++					bytes-lastBytes, recvBytes-lastRecvBytes, failed-lastFailed,
++					t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load(), t.stats.QueueDrops.Load())
++			}
 +			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d total_429=%d recovered_429=%d queue_full=%d",
  				(sent-lastSent)/5, (bytes-lastBytes)/5/1024,
  				(httpReqs-lastHTTP)/5, failed-lastFailed,
-@@ -1468,5 +1498,7 @@
+@@ -1468,5 +1503,7 @@
  				float64(batched-lastBatched)/float64(maxU64(batches-lastBatches, 1)),
  				(recv-lastRecv)/5, (recvBytes-lastRecvBytes)/5/1024,
 -				t.stats.WorkerBusy.Load(), t.config.WorkerCount)

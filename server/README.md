@@ -1,6 +1,6 @@
 # Standalone OpenFlux L4 exit · DNS and Volga
 
-A phone may send DNS packets to a private resolver that only works on its original network. The L4 exit normally dials that same address from the server. With this build the operator can map **one exact private IPv4 address on UDP/TCP port 53** to a reachable DNS server. The client still sees replies from the original endpoint.
+A phone may send DNS packets to a private resolver that only works on its original network. The L4 exit normally dials that same address from the server. With this build the operator can map **an explicit list of private IPv4 addresses on UDP/TCP port 53** to one reachable DNS server. The client still sees replies from the original endpoint.
 
 ## Build from this fork
 
@@ -26,16 +26,22 @@ Look for `[VOLGA] exit profile` at startup. When a running tunnel changes MTU it
 ## Configure DNS on an exit
 
 1. Check the DNS address in the client log and confirm unanswered requests to that address on the exit. Check the intended resolver from the exit host with `nslookup example.org 192.168.1.1`. Substitute your own trusted resolver. It will receive the mapped queries.
-2. Stop the old exit. Use the new executable with the same profile settings and add one argument as in the example below. The first IP is the original destination and the second is the resolver reachable from the exit. Both IPs are examples.
+2. Stop the old exit. Use the new executable with the same profile settings and add one argument as in the example below. The address before the comma is the original destination. The address after it is the resolver reachable from the exit. All addresses below are examples.
 
    ```text
    --exit-dns-map=10.1.2.3,192.168.1.1
    ```
 
+   If the phone uses different DNS addresses across networks, join only those observed addresses with `+`. The same process can then serve both. A different private resolver stays on its normal route and logs an occasional `[EXIT-DNS] unmapped private resolver` notice. The exit never adds it automatically.
+
+   ```text
+   --exit-dns-map=10.1.2.3+192.168.3.2,192.168.1.1
+   ```
+
 3. If mapped UDP requests keep going unanswered, test the chosen resolver over TCP from the exit host. On Windows, use `Resolve-DnsName example.org -Server 192.168.1.1 -TcpOnly -DnsOnly`. If it works, add `--exit-dns-tcp` alongside `--exit-dns-map`. The client continues to use UDP. The exit sends each mapped UDP question in a separate DNS-over-TCP exchange on port 53. DNS on this hop is unencrypted. Only use a resolver you trust. No alternate provider is selected automatically.
-4. With `-dd`, check for `udp-via-tcp=true` when TCP forwarding is enabled. In `[EXIT-DNS] mapped UDP`, `sent` counts questions written upstream and `replies` counts responses written back to the tunnel. In TCP forwarding mode, `failed` counts local errors and `truncated` counts replies with the TC bit. Outbound TCP exchanges have a three-second budget. Errors return SERVFAIL for valid queries. Replies above the UDP limit (512 bytes by default, up to 1232 with EDNS) set TC so the client can retry over TCP. Verify an actual page load. Keep debug logs private.
-5. The Volga statistics line shows failed submissions over the last five seconds in `fail`. It also gives the last unexpected HTTP status, cumulative HTTP 413 count and cumulative HTTP client errors. A previous status can remain visible after recovery. Compare successive values of `total_429`, `recovered_429` and `queue_full` for rate limits, successful retries and full-queue events. A recovered 429 adds to the first two counters without counting as a failed submission.
-6. Omit `--exit-dns-tcp` to restore UDP forwarding. To disable the mapping entirely, omit both flags. If the phone changes networks and its DNS address changes, review the first IP.
+4. Check for `udp-via-tcp=true` when TCP forwarding is enabled. In `[EXIT-DNS] mapped UDP`, `sent` counts questions written upstream and `replies` counts responses written back to the tunnel. In TCP forwarding mode, `failed` counts local errors and `truncated` counts replies with the TC bit. Outbound TCP exchanges have a three-second budget. Errors return SERVFAIL for valid queries. Replies above the UDP limit (512 bytes by default, up to 1232 with EDNS) set TC so the client can retry over TCP. Verify an actual page load. Keep debug logs private.
+5. The native Volga exit shows `sent_bytes` and `recv_bytes` for each five-second interval without `-dd`. The counters refer to relay traffic, including protocol overhead. With detailed debugging the rates are rounded down to whole KB/s. The statistics line shows failed submissions over the last five seconds in `fail`. It also gives the cumulative HTTP 413 count and HTTP client errors. In detailed mode a previous HTTP status can remain visible after recovery. Compare successive values of `total_429`, `recovered_429` and `queue_full` for rate limits, successful retries and full-queue events. A recovered 429 adds to the first two counters without counting as a failed submission.
+6. Omit `--exit-dns-tcp` to restore UDP forwarding. To disable the mapping entirely, omit both flags. Review the list before the comma if the phone starts using another private resolver.
 
 The option requires `--role=exit --mode=l4`. Without this option, DNS destination mapping stays off. Other destinations, DNS over TLS/HTTPS and the host’s DNS settings are unaffected by the mapping. The existing upstream proxy policy and OS routes still apply. A VPN on the exit host can change resolver reachability.
 
@@ -43,12 +49,14 @@ The option requires `--role=exit --mode=l4`. Without this option, DNS destinatio
 
 Сборка из корня репозитория в Git Bash описана выше. Скопируй `openflux-exit-windows-amd64.exe` в папку старого сервера. Останови старый процесс. В своей команде PowerShell замени имя программы и добавь аргумент `--exit-dns-map=10.1.2.3,192.168.1.1`. Подставь свои адреса из журнала телефона и из проверки DNS на сервере. Сохрани ключ и ссылку действующего профиля.
 
+При смене сети телефон может использовать другой DNS. Чтобы обслуживать обе сети без перезапуска, перечисли нужные частные адреса через `+` до запятой. После запятой оставь один адрес выбранного резолвера. Пример для двух сетей — `--exit-dns-map=10.1.2.3+192.168.3.2,192.168.1.1`. Перенаправление применяется только к указанным адресам на порту 53. Для другого частного адреса появится предупреждение `unmapped private resolver`, его маршрут сохранится.
+
 Для `--transport=vyandex --negotiate` сервер автоматически предлагает MTU 1280 и ограничивает размер группы пакетов до 1536 байт. Volga объединяет до восьми небольших записей, если они помещаются в 1536 байт с учётом полей длины. Запросы к сервису выполняются по одному, с интервалом от 250 мс. Это ограничивает скорость, особенно на больших страницах. Точный предел сервиса неизвестен. При HTTP 413 журнал покажет размер запроса. Для ссылки на документ можно использовать `--url-file=.\document.txt`. Сохрани в этом файле ссылку из профиля без кавычек, в кодировке UTF-8.
 
 При HTTP 429 сервер выдерживает паузу `Retry-After`. При последовательных отказах минимальная пауза увеличивается с 2 до 60 секунд. Если сервис указал более долгую паузу, она сохраняется. При паузе не больше 5 секунд сервер один раз повторяет явно отклонённый запрос. При сетевой ошибке или HTTP 413 повтора нет. Поле `total_429` считает отказы, `recovered_429` — успешные повторы, `queue_full` — попытки отправить запись в заполненную очередь. Сравни значения за несколько интервалов. Не перезапускай процесс во время паузы.
 
 Если `sent` растёт, а `replies` остаётся нулевым, проверь выбранный DNS по TCP командой `Resolve-DnsName example.org -Server 192.168.1.1 -TcpOnly -DnsOnly`. Замени адрес на свой. Если ответ приходит, добавь к команде сервера `--exit-dns-tcp` вместе с `--exit-dns-map`. Телефон продолжит отправлять запросы по UDP, а сервер передаст их по TCP на порт 53 выбранного DNS. Этот участок не шифруется. Выбранный сервер DNS видит запрашиваемые имена. Автоматического переключения на другого провайдера нет.
 
-При запуске с `-dd` проверь строки `[VOLGA] exit profile` и `udp-via-tcp=true`. В строке `[EXIT-DNS] mapped UDP` поля `sent` и `replies` показывают число запросов к выбранному DNS и ответов, переданных обратно в стек туннеля. Рост `replies` сам по себе не подтверждает доставку на телефон. В режиме TCP поле `failed` учитывает локальные ошибки, а `truncated` — ответы, которые клиент может повторно запросить по TCP. В строке `[VOLGA-STATS]` поле `fail` относится к последним пяти секундам. Поля `total_413` и `request_errors` накапливаются с запуска, а `last_bad_status` хранит последний неожиданный код HTTP.
+При запуске проверь строки `[VOLGA] exit profile` и `udp-via-tcp=true`. В строке `[EXIT-DNS] mapped UDP` поля `sent` и `replies` показывают число запросов к выбранному DNS и ответов, переданных обратно в стек туннеля. Рост `replies` сам по себе не подтверждает доставку на телефон. В режиме TCP поле `failed` учитывает локальные ошибки, а `truncated` — ответы, которые клиент может повторно запросить по TCP. По умолчанию в строке `[VOLGA-STATS]` поля `sent_bytes`, `recv_bytes` и `fail` относятся к последним пяти секундам. Учтены и служебные данные. Поля `total_413` и `request_errors` накапливаются с запуска. В подробном журнале (`-dd`) показаны округлённые скорости и последний неожиданный код HTTP в `last_bad_status`.
 
-Не публикуй полный журнал, в нём могут быть ссылки на документы. Для отката запусти прежнюю команду. Если приложение сменит DNS после переключения сети, проверь первый адрес в параметре. Изменения системных маршрутов, DNS Windows и настроек телефона не требуются.
+Не публикуй полный журнал, в нём могут быть ссылки на документы. Для отката запусти прежнюю команду. Если приложение сменит DNS после переключения сети, проверь список перед запятой в параметре. Изменения системных маршрутов, DNS Windows и настроек телефона не требуются.
