@@ -1,16 +1,17 @@
-# OpenFlux · standalone L4 exit v6
+# OpenFlux · standalone L4 exit v7
 
 This build preserves the client protocol and the pinned core. Changes apply to the standalone exit. The desktop app's built-in executable and its downloads remain separate.
 
 ## Windows 11 x64
 
 1. Отключи OpenFlux на телефоне. Останови старый сервер в CMD через Ctrl+C. Сохрани прежние файлы для отката.
-2. Положи `Start-OpenFlux-v6.cmd` и `openflux-exit-v6-windows-amd64.exe` рядом с `secret.txt`, `yandex_cookies.txt` и `document.txt` действующего профиля. Если последнего файла нет, скрипт запросит ссылку на документ и сохранит её локально.
-3. Запусти `Start-OpenFlux-v6.cmd`. Проверка Windows запрашивает адрес docs.yandex.ru по TCP/53 у каждого из двух серверов Яндекс DNS. Если оба результата `[DNS-CHECK]` показывают `FAILED`, проверь доступность DNS с ПК. Проверка носит справочный характер. Запуск продолжается и при ошибке.
-4. Дождись `[EXIT-WEB] fair queue active` и успешного входа. На одном телефоне подключи прежний профиль. Сначала без звонка открой https://example.org/ в новой вкладке Chrome. Затем повтори проверку одновременно со звонком. После отключения подожди пять секунд перед повторным подключением.
-5. Если сайт не открывается, запиши код ошибки браузера и сравни строки `[EXIT-WEB]`, `[EXIT-DNS]`, `[EXIT-TCP]` и `[VOLGA-STATS]` за одну минуту. Рост `replies` и `down_bytes` подтверждает передачу в стек туннеля на ПК. В строке `[EXIT-WEB]` рост `first_acked` показывает, что телефон подтвердил получение первого сегмента с данными по TCP на порту 80 или 443. Это может быть ответ TLS на любом из подключений. Сам факт загрузки страницы проверяй в браузере. Полный журнал, ключ, QR-код, ссылку и cookies оставь у себя.
+2. Положи `Start-OpenFlux-v7.cmd`, `Start-OpenFlux-v7-TCP.cmd` и `openflux-exit-v7-windows-amd64.exe` рядом с `secret.txt`, `yandex_cookies.txt` и `document.txt` действующего профиля. Если последнего файла нет, скрипт запросит ссылку на документ и сохранит её локально.
+3. Запусти `Start-OpenFlux-v7.cmd`. Проверка Windows запрашивает адрес docs.yandex.ru по TCP/53 у каждого из двух серверов Яндекс DNS. Если оба результата `[DNS-CHECK]` показывают `FAILED`, проверь доступность DNS с ПК. Проверка носит справочный характер. Запуск продолжается и при ошибке.
+4. Дождись `[EXIT-WEB] fair queue active` и успешного входа. На одном телефоне подключи прежний профиль. Без звонка открой в Chrome https://example.org/?test=1, затем https://example.org/?test=2 и ещё один сайт. Разные адреса уменьшают вероятность попадания в кэш браузера. После отключения подожди пять секунд перед повторным подключением.
+5. Если страницы зависают, отключи телефон от OpenFlux, останови обычный сервер через Ctrl+C и запусти только `Start-OpenFlux-v7-TCP.cmd`. Снова подключи телефон, открой новые вкладки с другими значениями `test`. Этот режим отклоняет UDP на порт 443 для **всех** приложений туннеля, чтобы браузер мог попробовать HTTPS по TCP. Переход на TCP зависит от браузера. Приложения и звонки, которым нужен UDP/443, могут перестать работать. Другие порты UDP остаются доступны. Для возврата останови процесс и запусти обычный CMD.
+6. Если сайт не открывается, запиши код ошибки браузера и сравни строки `[EXIT-WEB]`, `[EXIT-DNS]`, `[EXIT-TCP]` и `[VOLGA-STATS]` за одну минуту. Рост `replies` и `down_bytes` подтверждает передачу в стек туннеля на ПК. В строке `[EXIT-WEB]` рост `first_acked` показывает, что телефон подтвердил получение первого сегмента с данными по TCP на порту 80 или 443. Это может быть ответ TLS на любом из подключений. Сам факт загрузки страницы проверяй в браузере. Полный журнал, ключ, QR-код, ссылку и cookies оставь у себя.
 
-Скрипт включает Яндекс DNS Базовый для процесса сервера и всех обычных запросов IPv4 на порт 53 из туннеля. Участок от сервера до резолвера использует DNS по TCP без шифрования. Яндекс видит запрашиваемые имена. Настройки Windows и Android сохраняются. Защищённый DNS в браузере или ОС может идти отдельно. Для отката останови v6 через Ctrl+C и запусти старый CMD.
+Скрипт включает Яндекс DNS Базовый для процесса сервера и всех обычных запросов IPv4 на порт 53 из туннеля. Участок от сервера до резолвера использует DNS по TCP без шифрования. Яндекс видит запрашиваемые имена. Настройки Windows и Android сохраняются. Защищённый DNS в браузере или ОС может идти отдельно. Для отката останови v7 через Ctrl+C и запусти старый CMD.
 
 ## Build from this fork
 
@@ -19,13 +20,13 @@ Use Git, Bash, tar and the Go version in `OpenFlux/go.mod` or newer. From the re
 ```bash
 git submodule update --init OpenFlux
 bash scripts/build-exit.sh windows amd64
-cp build/server/openflux-exit-windows-amd64.exe openflux-exit-v6-windows-amd64.exe
-cp server/Start-OpenFlux-v6.cmd .
+cp build/server/openflux-exit-windows-amd64.exe openflux-exit-v7-windows-amd64.exe
+cp server/Start-OpenFlux-v7*.cmd .
 ```
 
 The script exports the pinned commit to a temporary directory, applies `server/core.patch`, copies the Go files, tests DNS, L4 streams, HTTPS, Session and the relay, then builds the executable. It leaves the submodules untouched. Use `linux amd64` for a Linux exit. Keep private runtime files outside the checkout.
 
-For the two slower offline tests run `OPENFLUX_TEST_RELAY=1 bash scripts/build-exit.sh windows amd64`. The load test starts a new HTTPS request while 30 TCP transfers share the same paced return path. All 31 use port 443. The loss test serves 60,395 deterministic bytes over HTTPS on loopback. A local HTTP transport on the return path enforces a synthetic 4096-byte body limit, returns one 429 and loses one data submission. The test checks the entire response, split and retry counters, the unconfirmed record count and TCP retransmission. The test adapter is excluded from the executable.
+For the two slower offline tests run `OPENFLUX_TEST_RELAY=1 bash scripts/build-exit.sh windows amd64`. The load test runs both HTTP/1.1 and HTTP/2 over TLS while 30 TCP downloads share the same paced return path on port 443. It verifies an initial page, two requests on the existing connection including an 8250-byte response, and another page over a fresh connection. The loss test serves 60,395 deterministic bytes over HTTPS on loopback. A local HTTP transport on the return path enforces a synthetic 4096-byte body limit, explicitly rejects the first multi-record batch with 413, returns one 429 and loses one data submission. The test checks the entire response, split and retry counters, the unconfirmed record count and TCP retransmission. The test adapter is excluded from the executable.
 
 ## Resolver choices
 
@@ -45,13 +46,15 @@ An exit serves one negotiated client at a time. With `--exit-protect-active` and
 
 ### Sharing a paced return path
 
-In a negotiated Volga exit, queued IP packets are scheduled per flow before framing. DNS responses and TCP control packets get early service. Connections on ports 80 and 443 can get a head start for their first 6144 sequence bytes, including TLS negotiation. One turn in four favors short datagrams and interactive traffic, and every fourth turn serves the next active flow in round-robin order. Packets keep their order within each flow. The queue is bounded to 256 waiting packets, subject to the batch byte budget. A full packet queue can wait for the configured stuck interval (default three seconds). Rejected sends are counted. The HTTP worker still processes records in order.
+In a negotiated Volga exit, queued IP packets are scheduled per flow before framing. DNS responses and TCP control packets get early service. Connections on ports 80 and 443 get an initial head start for 6144 bytes. When the reverse TCP ACK advances, the scheduler can favor the next 24 KiB of response data, including on an established connection. This is a hint that the client sent more data. It requires no inspection of application content. A duplicate ACK cannot renew the allowance. One turn in four favors short datagrams and interactive traffic, and every fourth turn serves the next active flow in round-robin order. Packets keep their order within each flow. The queue is bounded to 256 waiting packets, subject to the batch byte budget. A full packet queue can wait for the configured stuck interval (default three seconds). Rejected sends are counted. The HTTP worker still processes records in order.
 
 For L4 exits with a single paced carrier the tunnel stack limits each TCP send buffer to 3600 bytes. This keeps large responses from filling the return queue before a new connection starts. It trades some single-flow throughput for responsiveness. The host adapters, Android receive window and wire format stay unchanged.
 
+The optional `--exit-tcp-web` diagnostic requires a negotiated L4 exit. It declines destination UDP port 443 using the IP stack's ICMP Port Unreachable response. Both peers need ICMP error support to receive explicit errors. Other UDP ports and TCP handling are unchanged. The default launcher keeps UDP/443 enabled.
+
 ## Volga on the exit
 
-The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target at most 1536 bytes before encryption, even with a larger batch override. A single packet can travel alone. Leave MTU and batching overrides unset for the tested defaults. The exit uses one worker and a two-record queue ahead of HTTP serialization. While waiting to send, it can group up to eight independent records within 4608 framed bytes before Base64 and JSON. These are local budgets. The service's actual limits are unknown.
+The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target at most 1536 bytes before encryption, even with a larger batch override. A single packet can travel alone. Leave MTU and batching overrides unset for the tested defaults. The exit uses one worker and a two-record queue ahead of HTTP serialization. While waiting to send, it can group up to eight independent records within 4608 framed bytes before Base64 and JSON. The sender defers selecting another batch until close to the next permitted POST. Per-flow scheduling can respond to new requests while the relay waits. It also waits if three records are already committed to the worker or its queue, or one after a 413. These are local budgets. The service's actual limits are unknown.
 
 * POSTs start at least 500 ms apart. HTTP 429 pauses sending for the longer of Retry-After (seconds or HTTP date) and exponential backoff from two seconds to one minute. At most two retries reuse the same request and operation IDs, each only for a pause of at most five seconds. Longer pauses still apply to subsequent traffic. The rate recovers gradually. Allow the worker to wait.
 * HTTP 413 splits a rejected group in order at whole-record boundaries. Subsequent grouping falls back to 1536 framed bytes. A single rejected record is counted as unconfirmed. Ambiguous network errors never trigger automatic replay by the worker.
@@ -62,9 +65,9 @@ The native `vyandex` exit advertises MTU 1280. Negotiated Session groups target 
 | Log | Meaning |
 | --- | --- |
 | `[EXIT-DNS]` | `sent` counts UDP questions written upstream. `replies` counts valid upstream responses handed to the tunnel. `failed` and `truncated` track errors and TC responses in TCP forwarding mode. |
-| `[EXIT-WEB]` | TCP ports 80 and 443 across all apps. `syn` includes attempts and repeats. `opened` counts outbound connections. `first_data` counts first return data at the tunnel stack. `first_acked` observes a peer TCP acknowledgement covering that segment. `rst` counts resets in either direction, `udp443` counts UDP packets from the phone to port 443, and `all_send_errors` covers rejected sends across all ports. The bounded tracker samples at most 1024 pending flows and logs aggregate counts only. |
+| `[EXIT-WEB]` | TCP ports 80 and 443 across all apps. `syn` includes attempts and repeats. `opened` counts outbound connections. `first_data` counts first return data at the tunnel stack. `first_acked` observes a peer TCP acknowledgement covering that segment. `rst` counts resets in either direction, `udp443` counts UDP packets from the phone to port 443, and `all_send_errors` covers rejected sends across all ports. `phone_rst` counts resets from the phone. `phone_ack_bytes` estimates acknowledged return TCP data from observed sequence numbers, excluding repeated acknowledgements. It includes TLS traffic. `udp443_down_bytes` counts return payload bytes on unfragmented UDP/443 packets. `udp443_denied` counts rejections in diagnostic mode. The bounded tracker samples at most 1024 flows and logs aggregate counts only. |
 | `[EXIT-TCP]` | `opened` counts successful connections, including `dns_tcp` on port 53. `up_bytes` and `down_bytes` count bytes written to the next socket. Check `dial_fail`, `copy_fail`, `retrans` and `udp_limit` for connection errors, retransmissions and UDP flow saturation. |
-| `[VOLGA-STATS]` | The first four fields cover five seconds. Bytes include overhead. `posts` counts accepted submissions and `fail` counts failed worker groups. Other counters accumulate except the current `queued` depth. |
+| `[VOLGA-STATS]` | The first four fields cover five seconds. Bytes include overhead. `posts` counts accepted submissions and `fail` counts failed worker groups. Other counters accumulate except the current `queued` depth and `last_bad_status`, the most recent HTTP rejection code, possibly already recovered. |
 | `total_429`, `recovered_429` | Rejections and successful retries. Multiple rejections can belong to a single POST. |
 | `total_413`, `split_413`, `unconfirmed` | Oversize responses, group splits and records lacking confirmation after delivery errors. A record can carry several IP packets. |
 | `waits`, `queue_full`, `request_errors` | Enqueue waits, failed enqueue attempts and HTTP client errors. None measures end-to-end packet loss directly. |

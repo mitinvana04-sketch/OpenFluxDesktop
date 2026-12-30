@@ -31,10 +31,10 @@ func (t *YandexVolgaTransport) localTestRelay(deliver func([]byte) error, faults
 // One worker. Refuse oversized bodies, impose one pause, then lose one
 // data POST so TCP must recover without an HTTP replay.
 type lossRelay struct {
-	faults  bool
-	deliver func([]byte) error
-	posts   int
-	lost    bool
+	faults         bool
+	deliver        func([]byte) error
+	posts          int
+	lost, rejected bool
 }
 
 func (l *lossRelay) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -46,9 +46,6 @@ func (l *lossRelay) RoundTrip(req *http.Request) (*http.Response, error) {
 	raw, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, err
-	}
-	if l.faults && len(raw) > 4096 {
-		return &http.Response{StatusCode: 413, Body: http.NoBody}, nil
 	}
 	var post struct {
 		Message struct{ Bundle []json.RawMessage }
@@ -63,11 +60,19 @@ func (l *lossRelay) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := json.Unmarshal(post.Message.Bundle[2], &blob); err != nil {
 		return nil, err
 	}
+	records := decodeBatch(blob)
+	// The smaller client window sometimes keeps every body below 4096
+	// bytes. Inject one explicit 413 on the first multi-record batch as
+	// well, so the split path never depends on scheduler timing.
+	if l.faults && (len(raw) > 4096 || (!l.rejected && len(records) > 1)) {
+		l.rejected = true
+		return &http.Response{StatusCode: 413, Body: http.NoBody}, nil
+	}
 	if l.faults && !l.lost && l.posts >= 9 && len(blob) > 1024 {
 		l.lost = true
 		return nil, io.ErrUnexpectedEOF
 	}
-	for _, p := range decodeBatch(blob) {
+	for _, p := range records {
 		if err := l.deliver(p); err != nil {
 			return nil, err
 		}

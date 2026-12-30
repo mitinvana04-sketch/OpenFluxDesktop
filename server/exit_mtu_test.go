@@ -78,8 +78,12 @@ func webPair(t *testing.T, wrap func(*volgaExitPipe, *yandex.YandexVolgaTranspor
 	profile := yandex.NewVolgaExit("https://example.invalid", transport.DefaultConfig())
 	start := func(raw transport.Transport, exit bool) *transport.Session {
 		t.Helper()
+		caps := transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP
+		if !exit || exitTCPWeb.Load() {
+			caps |= transport.CapabilityICMPErrors
+		}
 		s, err := transport.NewSession(transport.PeerParameters{
-			Capabilities:  transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP,
+			Capabilities:  caps,
 			MaxPacketSize: 1500,
 		}, exit)
 		if err != nil {

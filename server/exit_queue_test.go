@@ -132,3 +132,34 @@ func TestVolgaExitCallUnderLoad(t *testing.T) {
 	}
 	t.Fatal("short datagram stranded behind TCP flows")
 }
+
+// A second TLS request can arrive after the initial flight has lost its
+// priority. Pure client ACKs do not advance the reverse ACK number.
+func TestVolgaExitReuse(t *testing.T) {
+	b := NewBatchedTransport(nil)
+	b.initExitQueue()
+	q := b.exitQ
+	check := func(seq, ack uint32, flags byte, size, want int) {
+		t.Helper()
+		p := exitTestPacket(443, 31, flags, seq, size)
+		binary.BigEndian.PutUint32(p[control.EnvelopeSize+28:], ack)
+		_, got := q.classify(p)
+		if got != want {
+			t.Fatalf("seq=%d ack=%d flags=%x priority=%d want %d", seq, ack, flags, got, want)
+		}
+	}
+	const nearWrap = 0xfffffff0
+	check(nearWrap, nearWrap, 18, 0, 2)
+	check(1, nearWrap, 16, 500, 1)
+	check(6190, nearWrap, 16, 200, 0)
+	check(6390, 18, 16, 0, 2)
+	check(6390, 18, 16, 800, 1)
+	check(14300, 18, 16, 800, 1)
+	check(6390+24*1024, 18, 16, 900, 0)
+	check(32000, 17, 16, 800, 0)
+	check(33000, 100, 16, 800, 1)
+	check(33800, 100, 17, 0, 2)
+	if len(q.opening) != 0 {
+		t.Fatal("FIN leaked classifier state")
+	}
+}

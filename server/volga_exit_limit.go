@@ -20,10 +20,12 @@ const volgaMinInterval = 500 * time.Millisecond
 // All incarnations of the one exit worker share the same schedule, including
 // across cookie refreshes. The lock is never held while waiting or doing I/O.
 type volgaExitPacer struct {
-	mu      sync.Mutex
-	next    time.Time
-	gap     time.Duration
-	backoff time.Duration
+	mu       sync.Mutex
+	next     time.Time
+	gap      time.Duration
+	backoff  time.Duration
+	pending  int
+	released chan struct{}
 }
 
 func (p *volgaExitPacer) wait(ctx context.Context) error {
@@ -147,16 +149,61 @@ func (p *volgaExitPacer) remaining() time.Duration {
 	return max(0, time.Until(p.next))
 }
 
-// ExitBatchDelay is a local Session hint. Leave enough time for the
-// transport's own batching timer and never wait out a long Retry-After
-// in the Session layer. postRelay enforces the full pause separately.
-func (t *YandexVolgaTransport) ExitBatchDelay() func() time.Duration {
-	if p := t.config.exitPacer; p != nil {
-		return func() time.Duration {
-			return min(500*time.Millisecond, max(0, p.remaining()-t.config.BatchTimeout))
+// Keep packets eligible for scheduling until just before the next POST.
+// Once encrypted, a batch cannot be reordered or interrupted by a new SYN.
+// Track all committed records, including the worker's local batch, records
+// waiting in the channel and a delivery currently observing Retry-After.
+func (p *volgaExitPacer) adjustPending(delta int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pending += delta
+	if delta < 0 && p.released != nil {
+		close(p.released)
+		p.released = nil
+	}
+}
+
+// ExitBatchWait is local to the exit. It limits work ahead of the scheduler,
+// never grants permission to issue HTTP. postRelay owns that decision.
+func (t *YandexVolgaTransport) ExitBatchWait() func(<-chan struct{}) bool {
+	p := t.config.exitPacer
+	if p == nil {
+		return nil
+	}
+	return func(stop <-chan struct{}) bool {
+		for {
+			p.mu.Lock()
+			limit := volgaExitPostBytes / volgaExitBatchBytes
+			if t.stats.HTTP413.Load() > 0 {
+				limit = 1
+			}
+			if p.pending >= limit {
+				if p.released == nil {
+					p.released = make(chan struct{})
+				}
+				ch := p.released
+				p.mu.Unlock()
+				select {
+				case <-stop:
+					return false
+				case <-ch:
+					continue
+				}
+			}
+			delay := max(0, time.Until(p.next)) - 2*t.config.BatchTimeout
+			p.mu.Unlock()
+			if delay <= 0 {
+				return true
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-stop:
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
 		}
 	}
-	return nil
 }
 
 var errExitOversize = errors.New("status 413")

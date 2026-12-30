@@ -248,6 +248,9 @@ func TestVolgaExitQueueCancel(t *testing.T) {
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("send on stop: %v", err)
 		}
+		if r.config.exitPacer.pending != 0 || r.stats.Unconfirmed.Load() != uint64(cap(r.batchQueue)) {
+			t.Fatal("pending records leaked on shutdown")
+		}
 		if r.stats.QueueWaits.Load() != 2 || r.stats.QueueDrops.Load() != 1 {
 			t.Fatal("waits and failed enqueues were not counted separately")
 		}
@@ -343,6 +346,55 @@ func TestVolgaExitPartialSplit(t *testing.T) {
 		err := r.deliverRecords([][]byte{{1}, {2}, {3}, {4}})
 		if err == nil || calls != 4 || r.stats.PacketsSent.Load() != 1 || r.stats.Unconfirmed.Load() != 3 || !r.config.exitPacer.paused() {
 			t.Fatalf("partial split lost count or retried during a pause, calls=%d", calls)
+		}
+	})
+}
+
+// Keep one scheduling opportunity open for a request arriving between POSTs.
+// No dependency on real time, DNS, a browser or an external document.
+func TestVolgaExitWaitForWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		carrier := NewVolgaExit("https://example.invalid", transport.DefaultConfig())
+		p := carrier.config.exitPacer
+		wait := carrier.ExitBatchWait()
+		stop := make(chan struct{})
+		if !wait(stop) {
+			t.Fatal("initial slot unavailable")
+		}
+		if err := p.wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		p.adjustPending(3)
+		returned := make(chan bool, 1)
+		go func() { returned <- wait(stop) }()
+		synctest.Wait()
+		if len(returned) != 0 {
+			t.Fatal("prebuilt a fourth record")
+		}
+		p.adjustPending(-3)
+		if !<-returned || time.Since(start) != volgaMinInterval-2*carrier.config.BatchTimeout {
+			t.Fatal("wrong scheduling lead time", time.Since(start))
+		}
+		carrier.stats.HTTP413.Add(1)
+		p.adjustPending(1)
+		go func() { returned <- wait(stop) }()
+		synctest.Wait()
+		if len(returned) != 0 {
+			t.Fatal("excess record after 413")
+		}
+		close(stop)
+		if <-returned {
+			t.Fatal("worker shutdown did not cancel wait")
+		}
+		p.adjustPending(-1)
+		stop = make(chan struct{})
+		p.rejected("60")
+		go func() { returned <- wait(stop) }()
+		synctest.Wait()
+		close(stop)
+		if <-returned {
+			t.Fatal("did not stop during retry delay")
 		}
 	})
 }

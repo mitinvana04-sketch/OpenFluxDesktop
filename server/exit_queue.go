@@ -21,8 +21,8 @@ type exitFlowQueue struct {
 }
 
 type webStart struct {
-	seq    uint32
-	serial uint64
+	syn, seq, ack, budget uint32
+	serial                uint64
 }
 
 type exitFlow struct {
@@ -77,12 +77,13 @@ func (q *exitFlowQueue) classify(raw []byte) (flowKeyBytes, int) {
 		delete(q.opening, k)
 	}
 	if src == 80 || src == 443 {
-		// Give the beginning of a web response (including the TLS flight)
-		// a bounded head start. A large HTTP download then joins bulk flows.
-		seq := binary.BigEndian.Uint32(tcp[4:8])
+		// An advance of the return ACK means the client sent additional
+		// bytes. This is a scheduling hint, not an HTTP parser. Reused
+		// TLS connections need a chance to start the next reply too.
+		seq, ack := binary.BigEndian.Uint32(tcp[4:8]), binary.BigEndian.Uint32(tcp[8:12])
 		if flags&2 != 0 {
 			// A duplicate SYN-ACK must not repeatedly restart priority.
-			if prior, found := q.opening[k]; !found || prior.seq != seq+1 {
+			if prior, found := q.opening[k]; !found || prior.syn != seq {
 				if !found && len(q.opening) >= 1024 {
 					for old := range q.opening {
 						delete(q.opening, old)
@@ -90,13 +91,19 @@ func (q *exitFlowQueue) classify(raw []byte) (flowKeyBytes, int) {
 					}
 				}
 				q.serial++
-				q.opening[k] = webStart{seq + 1, q.serial}
+				q.opening[k] = webStart{syn: seq, seq: seq + 1, ack: ack, budget: 6144, serial: q.serial}
 			}
 		}
 		if start, ok := q.opening[k]; ok && flags&2 == 0 {
-			if seq-start.seq >= 6144 {
-				delete(q.opening, k)
-			} else if len(tcp) > size {
+			if flags&16 != 0 && int32(ack-start.ack) > 0 {
+				q.serial++
+				start.seq, start.ack, start.serial = seq, ack, q.serial
+				start.budget = 24 * 1024
+				q.opening[k] = start
+			}
+			// Sequence-space accounting avoids granting fresh credit for
+			// duplicate ACKs, window updates and retransmitted segments.
+			if len(tcp) > size && seq-start.seq < start.budget {
 				return k, 1
 			}
 		}
@@ -126,7 +133,7 @@ func (b *BatchedTransport) offerExit(p []byte) bool {
 		q.ring = append(q.ring, f)
 	}
 	// Keep the classification of an already queued packet even if a
-	// later FIN or data beyond the first flight retires the flow hint.
+	// later ACK advances the hint or a FIN retires it.
 	f.packets = append(f.packets, exitPacket{p, priority, q.opening[k].serial})
 	return true
 }
@@ -173,7 +180,7 @@ func (b *BatchedTransport) takeExit() []byte {
 		var newest uint64
 		for i, f := range q.ring {
 			rank := f.packets[0].priority
-			// New connections have no useful congestion window yet.
+			// Favor recent connections and replies on reused connections.
 			// Give their first flight a head start even when older
 			// downloads also use 443. Every fourth pick remains FIFO
 			// across active flows, regardless of arrivals.

@@ -14,11 +14,11 @@ import (
 type pacedExitPipe struct {
 	*volgaExitPipe
 	send  func([]byte) error
-	delay func() time.Duration
+	delay func(<-chan struct{}) bool
 }
 
-func (p *pacedExitPipe) ExitBatchDelay() func() time.Duration { return p.delay }
-func (p *pacedExitPipe) Send(b []byte) error                  { return p.send(b) }
+func (p *pacedExitPipe) ExitBatchWait() func(<-chan struct{}) bool { return p.delay }
+func (p *pacedExitPipe) Send(b []byte) error                       { return p.send(b) }
 
 func TestVolgaExitRelayLoss(t *testing.T) {
 	var stats *yandex.VolgaStats
@@ -26,7 +26,7 @@ func TestVolgaExitRelayLoss(t *testing.T) {
 		send, stop, counters := profile.LocalLossRelay(pipe.Send)
 		t.Cleanup(stop)
 		stats = counters
-		return &pacedExitPipe{pipe, send, profile.ExitBatchDelay()}
+		return &pacedExitPipe{pipe, send, profile.ExitBatchWait()}
 	}
 	data := make([]byte, 60395)
 	rand.New(rand.NewSource(42)).Read(data)
