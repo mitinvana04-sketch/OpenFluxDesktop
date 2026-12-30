@@ -101,12 +101,12 @@
 +		t.web = &webStats{}
 +		// Avoid buffering megabytes per socket behind a low-rate return
 +		// path. Backpressure the origin before the shared queue fills up.
-+		const flight = 3600
-+		limit := tcpip.TCPSendBufferSizeRangeOption{Min: flight, Default: flight, Max: flight}
++		const flight = exitBaseFlight
++		limit := tcpip.TCPSendBufferSizeRangeOption{Min: flight, Default: flight, Max: exitBusyFlight}
 +		if err := t.gvisorStack.SetTransportProtocolOption(tcp.ProtocolNumber, &limit); err != nil {
 +			utils.Infof("[EXIT-WEB] send buffer limit failed: %v", err)
 +		} else {
-+			utils.Infof("[EXIT-WEB] fair queue active, burst scheduling enabled, TCP send buffer=%d bytes", flight)
++			utils.Infof("[EXIT-WEB] fair queue active, burst scheduling enabled, TCP send buffer=%d..%d bytes", flight, exitBusyFlight)
 +		}
 +	}
  
@@ -132,15 +132,19 @@
 +			}); err != nil {
  				utils.Debugf("[TUNNEL] trans.SendFill error: %v", err)
  				t.refused(err, written)
-@@ -211,4 +233,7 @@
+@@ -211,4 +233,11 @@
  	trans.Receive(func(data []byte) {
  		network.LogPacket("TUNNEL", fromPeer, data)
 +		if t.web != nil {
 +			t.web.observe(data, true)
++			if fitted := fitWebMSS(data); fitted != nil {
++				t.web.fittedSYN.Add(1)
++				data = fitted
++			}
 +		}
  		tunnelEP.InjectInbound(data)
  	})
-@@ -232,5 +257,19 @@
+@@ -232,5 +261,19 @@
  	t.gvisorStack.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
  	udpFwd := udp.NewForwarder(t.gvisorStack, t.handleExitUDP)
 -	t.gvisorStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
@@ -161,13 +165,13 @@
 +	}
  }
  
-@@ -239,4 +278,5 @@
+@@ -239,4 +282,5 @@
  func (t *TCPTunnel) handleExitUDP(r *udp.ForwarderRequest) bool {
  	if t.udpFlows.Add(1) > 256 {
 +		t.streams.udpLimited.Add(1)
  		t.udpFlows.Add(-1)
  		return true
-@@ -253,6 +293,15 @@
+@@ -253,6 +297,15 @@
  	}
  	local := gonet.NewUDPConn(&wq, ep)
 +	target, viaTCP := exitDestination(dest)
@@ -184,7 +188,7 @@
 +	remote, err := dialExitUDP(target)
  	if err != nil {
  		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
-@@ -288,4 +337,11 @@
+@@ -288,4 +341,11 @@
  					return
  				}
 +				if target != dest {
@@ -196,7 +200,19 @@
 +				}
  			}
  		}
-@@ -313,6 +369,11 @@
+@@ -310,9 +370,22 @@
+ 	}
+ 	r.Complete(false)
+-	local := gonet.NewTCPConn(&wq, ep)
++	base := gonet.NewTCPConn(&wq, ep)
++	var local net.Conn = base
++	if t.web != nil {
++		opts := ep.SocketOptions()
++		opts.SetSendBufferSize(exitBaseFlight, true)
++		if id.LocalPort == 80 || id.LocalPort == 443 {
++			local = &exitWebConn{base, opts, &t.web.largeWriters}
++		}
++	}
  
  	utils.SafeGo("exit.flow", func() {
 -		remote, err := dialExitTCP(dest)
@@ -209,7 +225,7 @@
 +			}
  			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
  			local.Close()
-@@ -330,14 +391,12 @@
+@@ -330,14 +403,12 @@
  		utils.Debugf("[EXIT] %s connected", dest)
  
 -		go func() {
@@ -232,7 +248,7 @@
 +		t.streams.bridge(local, remote, t.stopCh)
  	})
  }
-@@ -463,12 +522,26 @@
+@@ -463,12 +534,26 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
@@ -261,7 +277,7 @@
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
  					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
  					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
-@@ -483,5 +556,7 @@
+@@ -483,5 +568,7 @@
  			}
  			lastRetrans, lastQueueWaits, lastSendRetries = retrans, carrier.QueueWaits, carrier.SendRetries
 -			t.logBusiestFlow()
@@ -270,7 +286,7 @@
 +			}
  		}
  	}
-@@ -564,4 +639,7 @@
+@@ -564,4 +651,7 @@
  // wrote it; it is only read here.
  func (t *TCPTunnel) refused(err error, orig []byte) {
 +	if t.web != nil {
@@ -481,7 +497,7 @@
 +		}
  		return err
  	}
-@@ -894,11 +956,24 @@
+@@ -894,11 +956,26 @@
  	io.Copy(io.Discard, resp.Body)
  
 +	if resp.StatusCode != 204 && resp.StatusCode != 200 {
@@ -491,6 +507,7 @@
  		return fmt.Errorf("%w: status %d", errAuthRejected, resp.StatusCode)
  	}
 +	if resp.StatusCode == http.StatusRequestEntityTooLarge {
++		r.config.exitPacer.observeGroup(totalBytes+2*len(batch), len(batch), true)
 +		r.stats.HTTP413.Add(1)
 +		// Repeating an unchanged oversized request would only add load.
 +		if utils.Throttled("volga.http413", 5*time.Second) {
@@ -502,11 +519,12 @@
  		return fmt.Errorf("status %d", resp.StatusCode)
  	}
  
++	r.config.exitPacer.observeGroup(totalBytes+2*len(batch), len(batch), false)
 +	r.stats.HTTPReqsSent.Add(1)
 +	r.stats.BatchesSent.Add(1)
  	r.stats.PacketsSent.Add(uint64(len(batch)))
  	r.stats.PacketsBatched.Add(uint64(len(batch)))
-@@ -1448,5 +1523,7 @@
+@@ -1448,5 +1525,7 @@
  			data := t.stats.DataPacketsQueued.Load()
  			recvData := t.stats.DataPacketsRecv.Load()
 -			if stalled.Observe(data-lastData, recvData-lastRecvData) {
@@ -515,7 +533,7 @@
 +			} else if stalled.Observe(data-lastData, recvData-lastRecvData) {
  				utils.Debugf("[VOLGA] outbound traffic has no replies; refreshing the session")
  				t.linkMu.Lock()
-@@ -1462,5 +1539,17 @@
+@@ -1462,5 +1541,17 @@
  			batched := t.stats.PacketsBatched.Load()
  
 -			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d",
@@ -526,15 +544,15 @@
 +					queued = len(t.relay.batchQueue)
 +				}
 +				t.linkMu.Unlock()
-+				utils.Infof("[VOLGA-STATS] last_5s sent_bytes=%d recv_bytes=%d posts=%d fail=%d | total_429=%d recovered_429=%d total_413=%d request_errors=%d queue_full=%d waits=%d queued=%d/%d split_413=%d unconfirmed=%d last_bad_status=%d",
++				utils.Infof("[VOLGA-STATS] last_5s sent_bytes=%d recv_bytes=%d posts=%d fail=%d | total_429=%d recovered_429=%d total_413=%d request_errors=%d queue_full=%d waits=%d queued=%d/%d split_413=%d unconfirmed=%d last_bad_status=%d post_budget=%d",
 +					bytes-lastBytes, recvBytes-lastRecvBytes, httpReqs-lastHTTP, failed-lastFailed,
 +					t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load(), t.stats.QueueDrops.Load(),
-+					t.stats.QueueWaits.Load(), queued, t.config.QueueSize, t.stats.Split413.Load(), t.stats.Unconfirmed.Load(), t.stats.LastBadStatus.Load())
++					t.stats.QueueWaits.Load(), queued, t.config.QueueSize, t.stats.Split413.Load(), t.stats.Unconfirmed.Load(), t.stats.LastBadStatus.Load(), t.config.exitPacer.postBudget(t.config.BatchMaxBytes))
 +			}
 +			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d total_429=%d recovered_429=%d queue_full=%d",
  				(sent-lastSent)/5, (bytes-lastBytes)/5/1024,
  				(httpReqs-lastHTTP)/5, failed-lastFailed,
-@@ -1468,5 +1557,7 @@
+@@ -1468,5 +1559,7 @@
  				float64(batched-lastBatched)/float64(maxU64(batches-lastBatches, 1)),
  				(recv-lastRecv)/5, (recvBytes-lastRecvBytes)/5/1024,
 -				t.stats.WorkerBusy.Load(), t.config.WorkerCount)

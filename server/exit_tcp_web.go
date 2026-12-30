@@ -17,6 +17,8 @@ func EnableExitTCPWeb() { exitTCPWeb.Store(true) }
 // Header-only counters for all IPv4 flows on 80/443. Acknowledging a
 // segment proves receipt by the peer stack, not a successful TLS request.
 type webStats struct {
+	largeWriters                                     atomic.Int32
+	fittedSYN                                        atomic.Uint64
 	ackBytes                                         atomic.Uint64
 	syn, sent, acked, resets, udp, refused           atomic.Uint64
 	opened, dialFailed, phoneRST, udpDown, udpDenied atomic.Uint64
@@ -146,6 +148,6 @@ func (w *webStats) observe(p []byte, fromPhone bool) {
 }
 
 func (w *webStats) report() {
-	utils.Infof("[EXIT-WEB] syn=%d opened=%d dial_fail=%d first_data=%d first_acked=%d rst=%d udp443=%d all_send_errors=%d phone_rst=%d udp443_down_bytes=%d udp443_denied=%d phone_ack_bytes=%d",
-		w.syn.Load(), w.opened.Load(), w.dialFailed.Load(), w.sent.Load(), w.acked.Load(), w.resets.Load(), w.udp.Load(), w.refused.Load(), w.phoneRST.Load(), w.udpDown.Load(), w.udpDenied.Load(), w.ackBytes.Load())
+	utils.Infof("[EXIT-WEB] syn=%d opened=%d dial_fail=%d first_data=%d first_acked=%d rst=%d udp443=%d all_send_errors=%d phone_rst=%d udp443_down_bytes=%d udp443_denied=%d phone_ack_bytes=%d fitted_syn=%d",
+		w.syn.Load(), w.opened.Load(), w.dialFailed.Load(), w.sent.Load(), w.acked.Load(), w.resets.Load(), w.udp.Load(), w.refused.Load(), w.phoneRST.Load(), w.udpDown.Load(), w.udpDenied.Load(), w.ackBytes.Load(), w.fittedSYN.Load())
 }

@@ -35,7 +35,7 @@ git -C "$core" -c core.autocrlf=false archive "$pin" | tar -xf - -C "$tmp"
   unset GOOS GOARCH
   go test -mod=readonly -buildvcs=false -count=1 -run '^(TestExitDNS|TestExitTCP|TestVolgaExit|TestExitProtectActive)' ./transport ./tunnel ./transport/yandex ./transport/registry
   if [[ "${OPENFLUX_TEST_RELAY:-0}" == 1 ]]; then
-    go test -mod=readonly -buildvcs=false -count=1 -tags exitrelaytest -run '^TestVolgaExit(RelayLoss|WebLoad)$' -v ./tunnel
+    go test -mod=readonly -buildvcs=false -count=1 -tags exitrelaytest -run '^TestVolgaExit(RelayLoss|WebLoad|Rate)$' -v ./tunnel
   fi
   GOOS="$os" GOARCH="$arch" go build -mod=readonly -buildvcs=false -trimpath -ldflags '-s -w' -o "$out/$name" .
 )

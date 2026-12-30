@@ -381,7 +381,7 @@ func TestVolgaExitWaitForWorker(t *testing.T) {
 		if !<-returned || time.Since(start) != volgaMinInterval-2*carrier.config.BatchTimeout {
 			t.Fatal("wrong scheduling lead time", time.Since(start))
 		}
-		carrier.stats.HTTP413.Add(1)
+		p.observeGroup(4000, 3, true)
 		p.adjustPending(1, 1*volgaExitBatchBytes)
 		go func() { returned <- wait(stop) }()
 		synctest.Wait()
@@ -402,4 +402,109 @@ func TestVolgaExitWaitForWorker(t *testing.T) {
 			t.Fatal("did not stop during retry delay")
 		}
 	})
+}
+
+// Exercise the actual serializer, scheduler clock, size feedback and split
+// path with a synthetic 8 KiB HTTP ceiling. No external requests.
+func TestVolgaExitGroupFeedback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts, refused int
+		var previous time.Time
+		var delivered []byte
+		r := exitTestRelay(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+			attempts++
+			if !previous.IsZero() && time.Since(previous) < volgaMinInterval {
+				t.Fatal("group size changed HTTP pacing")
+			}
+			previous = time.Now()
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			if len(body) > 8192 {
+				refused++
+				return exitReply(413, ""), nil
+			}
+			var post struct {
+				Message struct{ Bundle []json.RawMessage }
+			}
+			if err := json.Unmarshal(body, &post); err != nil {
+				return nil, err
+			}
+			var raw []byte
+			if err := json.Unmarshal(post.Message.Bundle[2], &raw); err != nil {
+				return nil, err
+			}
+			for _, record := range decodeBatch(raw) {
+				delivered = append(delivered, record[0])
+			}
+			return exitReply(204, ""), nil
+		})
+		defer r.Stop()
+		var want []byte
+		send := func(n int) {
+			t.Helper()
+			var batch [][]byte
+			for range n {
+				id := byte(len(want) + 1)
+				want = append(want, id)
+				batch = append(batch, bytes.Repeat([]byte{id}, 1370))
+			}
+			if err := r.deliverRecords(batch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct{ n, limit int }{{3, 4608}, {4, 5632}} {
+			for range 3 {
+				if r.exitBatchLimit() != tc.limit {
+					t.Fatal("early growth or no growth", r.exitBatchLimit())
+				}
+				send(tc.n)
+			}
+		}
+		if r.exitBatchLimit() != 7040 {
+			t.Fatal("missing upper step")
+		}
+		send(5)
+		for range 5 {
+			send(4)
+		}
+		if r.exitBatchLimit() != 5632 || attempts != 14 || refused != 1 || !bytes.Equal(delivered, want) || r.stats.Unconfirmed.Load() != 0 {
+			t.Fatalf("limit=%d attempts=%d rejected=%d records=%v", r.exitBatchLimit(), attempts, refused, delivered)
+		}
+		r.config.exitPacer.observeGroup(5350, 4, true)
+		if r.exitBatchLimit() != 4608 {
+			t.Fatal("missing v8 fallback")
+		}
+		r.config.exitPacer.observeGroup(3900, 3, true)
+		if r.exitBatchLimit() != 1536 {
+			t.Fatal("missing single record fallback")
+		}
+	})
+}
+
+func TestVolgaExitSmallerSegments(t *testing.T) {
+	var p volgaExitPacer
+	for range 10 {
+		p.observeGroup(1700, 2, false)
+	}
+	if p.postBudget(7040) != 4608 {
+		t.Fatal("grew on sparse traffic")
+	}
+	for range 3 {
+		p.observeGroup(3*1100, 3, false)
+	}
+	if p.postBudget(7040) != 5632 {
+		t.Fatal("smaller packets blocked at initial group size")
+	}
+	for range 3 {
+		p.observeGroup(4*1100, 4, false)
+	}
+	if p.postBudget(7040) != 7040 {
+		t.Fatal("smaller packets blocked at intermediate size")
+	}
+	if p.postBudget(4800) != 4800 {
+		t.Fatal("configured maximum ignored")
+	}
 }

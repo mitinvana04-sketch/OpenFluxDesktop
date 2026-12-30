@@ -25,6 +25,8 @@ type volgaExitPacer struct {
 	gap                     time.Duration
 	backoff                 time.Duration
 	pending, committedBytes int
+	limit, filled           int
+	fixed                   bool
 	released                chan struct{}
 }
 
@@ -177,8 +179,12 @@ func (t *YandexVolgaTransport) ExitBatchWait() func(<-chan struct{}) bool {
 			// A compressed ACK group can occupy only a fraction of a
 			// full-size record. Leave room for one full record but allow
 			// additional small groups. The worker enforces the exact limit.
-			full := p.pending >= t.config.BatchSize || p.committedBytes > t.config.BatchMaxBytes-volgaExitBatchBytes
-			if t.stats.HTTP413.Load() > 0 {
+			limit := min(t.config.BatchMaxBytes, p.budgetLocked())
+			// One MTU packet plus envelope, record and length headers
+			// normally fits in 1408 bytes. Do not reserve the entire 1536
+			// grouping budget for the last packet in a busy slot.
+			full := p.pending >= t.config.BatchSize || p.committedBytes > limit-volgaRecordEstimate
+			if limit <= volgaExitBatchBytes {
 				full = p.pending >= 1
 			}
 			if full {

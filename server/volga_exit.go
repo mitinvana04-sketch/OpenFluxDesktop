@@ -13,7 +13,15 @@ import (
 const (
 	volgaExitMTU        = 1280
 	volgaExitBatchBytes = 1536
-	volgaExitPostBytes  = 4608 // combined records, before base64 and JSON
+	// Group whole records. All three budgets include the length prefixes,
+	// before base64 and JSON. Keep the v8 budget until the path is busy.
+	volgaStartBytes    = 4608
+	volgaMediumBytes   = 5632
+	volgaExitPostBytes = 7040
+	// Reserve enough for a typical full-size packet with encapsulation.
+	// Use the same threshold for scheduling and feedback so a group of
+	// smaller MSS segments can also trigger a larger budget.
+	volgaRecordEstimate = volgaExitMTU + 128
 )
 
 // NewVolgaExit serializes POSTs. Small queued records can share one
@@ -27,7 +35,7 @@ func NewVolgaExit(docURL string, base transport.TransportConfig) *YandexVolgaTra
 	cfg.BatchTimeout = 15 * time.Millisecond
 	cfg.exitPacer = &volgaExitPacer{}
 	t := NewYandexVolgaTransportWithConfig(docURL, base, cfg)
-	utils.Infof("[VOLGA] exit profile: MTU hint=%d batch hint=%d max records/POST=%d framed bytes/POST=%d workers=%d min_interval=%v",
+	utils.Infof("[VOLGA] exit profile: MTU hint=%d batch hint=%d max records/POST=%d max framed bytes/POST=%d workers=%d min_interval=%v",
 		volgaExitMTU, volgaExitBatchBytes, cfg.BatchSize, cfg.BatchMaxBytes, cfg.WorkerCount, volgaMinInterval)
 	return t
 }
@@ -46,12 +54,63 @@ func (t *YandexVolgaTransport) CarrierMTU() int {
 	return transport.DefaultCarrierMTU
 }
 
-// Keep the Session record budget unchanged. If the relay refuses a
-// request as oversized, stop grouping beyond that budget for the rest
-// of the run. Never replay a rejected 413, or fragment a record here.
+// The worker and the upstream scheduler must use the same live limit,
+// even after an authorization refresh replaces the relay client.
 func (r *relayClient) exitBatchLimit() int {
-	if r.config.exitPacer != nil && r.stats.HTTP413.Load() > 0 {
-		return min(r.config.BatchMaxBytes, volgaExitBatchBytes)
+	return r.config.exitPacer.postBudget(r.config.BatchMaxBytes)
+}
+
+func (p *volgaExitPacer) postBudget(maxBytes int) int {
+	if p == nil {
+		return maxBytes
 	}
-	return r.config.BatchMaxBytes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return min(maxBytes, p.budgetLocked())
+}
+
+func (p *volgaExitPacer) budgetLocked() int {
+	if p.limit == 0 {
+		return volgaStartBytes
+	}
+	return p.limit
+}
+
+// A larger budget never delays a small request or changes the HTTP clock.
+// Only grow after three well-filled, successful groups at the current size.
+// Once any 413 is observed, keep a smaller limit for this transport's life.
+func (p *volgaExitPacer) observeGroup(bytes, records int, oversized bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	limit := p.budgetLocked()
+	if oversized {
+		p.fixed = true
+		p.filled = 0
+		// Select a strictly lower step with headroom below the actual
+		// rejected size, even if the request was only partly full.
+		switch {
+		case records > 1 && limit > volgaMediumBytes && bytes >= volgaMediumBytes+256:
+			p.limit = volgaMediumBytes
+		case records > 1 && limit > volgaStartBytes && bytes >= volgaStartBytes+256:
+			p.limit = volgaStartBytes
+		default:
+			p.limit = volgaExitBatchBytes
+		}
+		return
+	}
+	if p.fixed || limit >= volgaExitPostBytes || records < 2 || bytes <= limit-volgaRecordEstimate || bytes > limit {
+		return
+	}
+	p.filled++
+	if p.filled >= 3 {
+		p.filled = 0
+		if limit == volgaStartBytes {
+			p.limit = volgaMediumBytes
+		} else {
+			p.limit = volgaExitPostBytes
+		}
+	}
 }
