@@ -5,6 +5,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"math/rand"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/network"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/yandex"
 )
@@ -22,11 +24,12 @@ import (
 // An HTTPS page starts while the same return path is busy with other
 // downloads. The local relay accepts every request. No WAN is involved.
 func TestVolgaExitWebLoad(t *testing.T) {
-	t.Run("HTTP1", func(t *testing.T) { webRepeatLoad(t, 1) })
-	t.Run("HTTP2", func(t *testing.T) { webRepeatLoad(t, 2) })
+	t.Run("HTTP1", func(t *testing.T) { webRepeatLoad(t, 1, 30, false) })
+	t.Run("HTTP2", func(t *testing.T) { webRepeatLoad(t, 2, 30, false) })
+	t.Run("Burst", func(t *testing.T) { webRepeatLoad(t, 2, 68, true) })
 }
 
-func webRepeatLoad(t *testing.T, version int) {
+func webRepeatLoad(t *testing.T, version, count int, burst bool) {
 	var stats *yandex.VolgaStats
 	wrap := func(pipe *volgaExitPipe, profile *yandex.YandexVolgaTransport) transport.Transport {
 		send, stop, counters := profile.LocalCleanRelay(pipe.Send)
@@ -36,7 +39,7 @@ func webRepeatLoad(t *testing.T, version int) {
 	}
 	client, exit := webPair(t, wrap)
 	// Start several downloads together, after establishing the connections.
-	const count = 30
+
 	var down atomic.Int64
 	bg := &loadDialer{start: make(chan struct{})}
 	page := make([]byte, 8250)
@@ -85,6 +88,22 @@ func webRepeatLoad(t *testing.T, version int) {
 	}
 	if down.Load() < 2400 {
 		t.Fatal("no background load")
+	}
+	if burst {
+		// A burst of small, incompressible, DNS-sized IPv4 datagrams. Use
+		// local Session only. No real network, DNS names or external traffic.
+		rng := rand.New(rand.NewSource(11))
+		for j := range 90 {
+			packet := make([]byte, 152)
+			packet[0], packet[9], packet[3], packet[8] = 0x45, 17, 152, 64
+			copy(packet[12:20], []byte{192, 0, 2, 1, 10, 10, 10, 2})
+			binary.BigEndian.PutUint16(packet[10:12], network.IPChecksum(packet[:20]))
+			packet[21], packet[22], packet[23], packet[25] = 53, 125, byte(j), 132
+			rng.Read(packet[28:])
+			if err := exit.transport.Send(packet); err != nil {
+				t.Fatalf("burst %d: %v", j, err)
+			}
+		}
 	}
 	browser := web.Client()
 	browser.Timeout = 18 * time.Second

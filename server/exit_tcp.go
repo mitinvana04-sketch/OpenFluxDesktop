@@ -77,12 +77,14 @@ func (s *exitTCPStats) bridge(local, remote net.Conn, stop <-chan struct{}) {
 	}
 }
 
-func pacedExit(t transport.Transport) bool {
+func exitSession(t transport.Transport) *transport.Session {
 	if m, ok := t.(interface{ Session() *transport.Session }); ok {
 		t = m.Session()
 	}
 	if s, ok := t.(*transport.Session); ok {
-		return s.PacedExit()
+		return s
 	}
-	return false
+	return nil
 }
+
+func pacedExit(t transport.Transport) bool { s := exitSession(t); return s != nil && s.PacedExit() }

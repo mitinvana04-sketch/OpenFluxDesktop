@@ -106,7 +106,7 @@
 +		if err := t.gvisorStack.SetTransportProtocolOption(tcp.ProtocolNumber, &limit); err != nil {
 +			utils.Infof("[EXIT-WEB] send buffer limit failed: %v", err)
 +		} else {
-+			utils.Infof("[EXIT-WEB] fair queue active, repeat requests enabled, TCP send buffer=%d bytes", flight)
++			utils.Infof("[EXIT-WEB] fair queue active, burst scheduling enabled, TCP send buffer=%d bytes", flight)
 +		}
 +	}
  
@@ -232,7 +232,7 @@
 +		t.streams.bridge(local, remote, t.stopCh)
  	})
  }
-@@ -463,12 +522,22 @@
+@@ -463,12 +522,26 @@
  				time.Since(t.startTime).Round(time.Second),
  				t.exitMode.String(),
 -				t.packetCount.Load(),
@@ -243,6 +243,10 @@
  			)
 +			if t.web != nil {
 +				t.web.report()
++				if session := exitSession(t.transport); session != nil {
++					depth, queued, combined, retired, refused := session.ExitQueueStats()
++					utils.Infof("[EXIT-QUEUE] packets=%d bytes=%d combined=%d retired=%d full=%d", depth, queued, combined, retired, refused)
++				}
 +			}
 +			if t.isExitNode && exitDNS.Load() != nil {
 +				utils.Infof("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
@@ -257,7 +261,16 @@
 +				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
  					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
  					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
-@@ -564,4 +633,7 @@
+@@ -483,5 +556,7 @@
+ 			}
+ 			lastRetrans, lastQueueWaits, lastSendRetries = retrans, carrier.QueueWaits, carrier.SendRetries
+-			t.logBusiestFlow()
++			if utils.Level() >= utils.LevelPackets {
++				t.logBusiestFlow()
++			}
+ 		}
+ 	}
+@@ -564,4 +639,7 @@
  // wrote it; it is only read here.
  func (t *TCPTunnel) refused(err error, orig []byte) {
 +	if t.web != nil {
@@ -346,8 +359,8 @@
  	r.wg.Wait()
 +	if p := r.config.exitPacer; p != nil {
 +		// A stopped worker may leave records behind during a link refresh.
-+		for range r.batchQueue {
-+			p.adjustPending(-1)
++		for pkt := range r.batchQueue {
++			p.adjustPending(-1, -len(pkt)-2)
 +			r.stats.Unconfirmed.Add(1)
 +		}
 +	}
@@ -367,10 +380,10 @@
  		return fmt.Errorf("transport stopped")
  	}
 +	if p := r.config.exitPacer; p != nil {
-+		p.adjustPending(1)
++		p.adjustPending(1, len(cp)+2)
 +		defer func() {
 +			if err != nil {
-+				p.adjustPending(-1)
++				p.adjustPending(-1, -len(cp)-2)
 +			}
 +		}()
 +	}
@@ -413,7 +426,7 @@
 -		err := r.deliver(batch)
 +		err := r.deliverRecords(batch)
 +		if p := r.config.exitPacer; p != nil {
-+			p.adjustPending(-len(batch))
++			p.adjustPending(-len(batch), -totalBytes)
 +		}
  		if err != nil {
  			r.stats.HTTPReqsFailed.Add(1)
@@ -594,7 +607,7 @@
 +	}
  	if cand == nil || cand.sender != sender {
  		if now.Sub(s.candidateLast) < candidateInterval {
-@@ -1639,4 +1671,7 @@
+@@ -1639,6 +1671,12 @@
  	}
  	link.lastHeard = time.Now()
 +	if s.protectActive {
@@ -602,6 +615,11 @@
 +	}
  	cb := s.dataCallback
  	s.mu.Unlock()
++	if link.batched.exitQ != nil && payload[9] == 6 {
++		link.batched.retireReset(p)
++	}
+ 	n := s.cntDataRecv.Add(1)
+ 	if n == 1 || n%100 == 0 {
 --- a/transport/encrypted.go
 +++ b/transport/encrypted.go
 @@ -333,6 +333,6 @@
@@ -653,19 +671,15 @@
 +	exitWait      func(<-chan struct{}) bool // defer scheduling while the HTTP worker is busy
  	maxBatchBytes int
  	maxBatchCount int
-@@ -205,4 +208,11 @@
- 		return err
+@@ -202,4 +205,7 @@
+ 		return fmt.Errorf("packet too large for batch record: %d bytes", len(p))
  	}
 +	if b.exitQ != nil {
-+		if err := b.sendExit(p); err != nil {
-+			b.queuedBytes.Add(-int64(len(p)))
-+			return err
-+		}
-+		return nil
++		return b.sendExit(p)
 +	}
- 	select {
- 	case <-b.stopCh:
-@@ -412,4 +422,7 @@
+ 	if err := b.reserve(int64(len(p))); err != nil {
+ 		return err
+@@ -412,4 +418,7 @@
  	var carry []byte // a packet that did not fit the strict batch being built: it starts the next one
  	for b.running.Load() {
 +		if b.exitWait != nil && !b.exitWait(b.stopCh) {
@@ -673,21 +687,27 @@
 +		}
  		var first []byte
  		if carry != nil {
-@@ -424,4 +437,6 @@
+@@ -424,4 +433,9 @@
  					return
  				case first = <-b.ctrl:
 +				case <-b.exitReady:
 +					first = b.takeExit()
++					if first == nil {
++						continue
++					}
  				case first = <-b.queue:
  					b.took(first)
-@@ -445,4 +460,6 @@
+@@ -445,4 +459,9 @@
  			default:
  				select {
 +				case <-b.exitReady:
 +					p = b.takeExit()
++					if p == nil {
++						continue
++					}
  				case p = <-b.queue:
  					b.took(p)
-@@ -472,5 +489,6 @@
+@@ -472,5 +491,6 @@
  			time.Since(b.lastFlush) > time.Duration(b.lingerMs)*time.Millisecond
  		if !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
 -			timer := time.NewTimer(time.Duration(b.lingerMs) * time.Millisecond)
@@ -695,11 +715,14 @@
 +			timer := time.NewTimer(linger)
  		linger:
  			for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
-@@ -487,4 +505,12 @@
+@@ -487,4 +507,15 @@
  					batch = append(batch, p)
  					size += 2 + len(p)
 +				case <-b.exitReady:
 +					p := b.takeExit()
++					if p == nil {
++						continue
++					}
 +					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
 +						carry = p
 +						break linger
@@ -708,7 +731,7 @@
 +					size += 2 + len(p)
  				case p := <-b.queue:
  					b.took(p)
-@@ -506,5 +532,11 @@
+@@ -506,5 +537,11 @@
  		}
  
 -		encoded := encodeBatchGated(batch, &b.gate)

@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/network"
 	"github.com/p1neappleXpress/OpenFlux/transport/control"
 )
 
@@ -85,24 +86,126 @@ func TestVolgaExitQueueBound(t *testing.T) {
 		b := NewBatchedTransport(nil)
 		b.initExitQueue()
 		b.running.Store(true)
-		for range cap(b.exitReady) {
-			if err := b.SendOwned(exitTestPacket(80, 1, 16, 1, 5)); err != nil {
+		start := time.Now()
+		for i := range batchQueueDepth {
+			if err := b.SendOwned(exitTestPacket(80, 1, 16, uint32(i)*1100, 1100)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		before := b.queuedBytes.Load()
-		start := time.Now()
-		if b.SendOwned(exitTestPacket(80, 1, 16, 1, 5)) == nil || time.Since(start) != b.stuckAfter {
-			t.Fatal("unbounded wait")
+		if b.SendOwned(exitTestPacket(80, 1, 16, 320000, 1100)) != ErrQueueFull {
+			t.Fatal("bulk limit")
 		}
-		done := make(chan error, 1)
-		go func() { done <- b.SendOwned(exitTestPacket(80, 1, 16, 1, 5)) }()
-		synctest.Wait()
-		close(b.stopCh)
-		if <-done == nil || b.queuedBytes.Load() != before {
-			t.Fatal("shutdown or reservation leak")
+		for i := range exitShortSlots {
+			if err := b.SendOwned(exitTestPacket(443, uint16(50+i), 18, 1, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if b.SendOwned(exitTestPacket(443, 2000, 18, 1, 0)) != ErrQueueFull || time.Since(start) != 0 {
+			t.Fatal("blocked a sender holding an endpoint lock, or failed to bound short packets")
+		}
+		for i := range batchQueueDepth + exitShortSlots {
+			select {
+			case <-b.exitReady:
+			default:
+				t.Fatal("lost wakeup")
+			}
+			pkt := b.takeExit()
+			if pkt == nil || i == 0 && exitSegment(pkt)[13] != 18 {
+				t.Fatal("missing packet or delayed handshake")
+			}
+		}
+		if len(b.exitReady) != 0 || b.exitQ.count != 0 || b.exitQ.regular != 0 || b.queuedBytes.Load() != 0 || b.exitQ.refused != 2 {
+			t.Fatal("leaked budget or incorrect refusals")
+		}
+		b.budget = 140
+		if b.SendOwned(exitTestPacket(80, 2, 16, 1, 1)) != nil || b.SendOwned(exitTestPacket(80, 2, 16, 2, 1)) != ErrQueueFull || time.Since(start) != 0 {
+			t.Fatal("byte limit")
 		}
 	})
+}
+
+func TestVolgaExitMerge(t *testing.T) {
+	b := NewBatchedTransport(nil)
+	b.initExitQueue()
+	b.running.Store(true)
+	send := func(seq, ack uint32, data int, value byte) {
+		raw := exitTestPacket(443, 300, 16, seq, data)
+		tcp := exitSegment(raw)
+		binary.BigEndian.PutUint32(tcp[8:], ack)
+		binary.BigEndian.PutUint16(tcp[14:], 600)
+		if data > 0 {
+			tcp[20] = value
+		}
+		if err := b.SendOwned(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(1, 10, 0, 0)
+	send(1, 15, 0, 0)
+	send(1, 15, 0, 0) // preserve duplicate ACK for fast retransmit
+	send(1, 15, 100, 1)
+	send(1, 15, 100, 1) // same queued data at the same sequence
+	send(1, 15, 100, 2)
+	send(101, 15, 100, 2)
+	send(1, 15, 100, 1) // original segment still queued before later data
+	if b.exitQ.combined != 3 || b.exitQ.count != 5 {
+		t.Fatal("unsafe or missing merge")
+	}
+	for i := range 5 {
+		<-b.exitReady
+		seg := exitSegment(b.takeExit())
+		if binary.BigEndian.Uint32(seg[8:]) != 15 || i == 2 && seg[20] != 1 || i == 3 && seg[20] != 2 {
+			t.Fatal("bad replacement")
+		}
+	}
+	if b.queuedBytes.Load() != 0 {
+		t.Fatal("merge leaked bytes")
+	}
+}
+
+func TestVolgaExitReset(t *testing.T) {
+	b := NewBatchedTransport(nil)
+	b.initExitQueue()
+	b.running.Store(true)
+	for i := range 3 {
+		raw := exitTestPacket(443, 330, 16, 1+uint32(i)*500, 500)
+		binary.BigEndian.PutUint32(exitSegment(raw)[8:], 777)
+		if err := b.SendOwned(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset := func(seq uint32) []byte {
+		raw := exitTestPacket(330, 443, 4, seq, 0)
+		p := raw[control.EnvelopeSize:]
+		binary.BigEndian.PutUint16(p[10:], network.IPChecksum(p[:20]))
+		binary.BigEndian.PutUint16(p[36:], network.TCPChecksum(p[20:], [4]byte{}, [4]byte{}))
+		return raw
+	}
+	damaged, other := reset(777), reset(777)
+	damaged[len(damaged)-1] ^= 1
+	other[6] = 1
+	for _, p := range [][]byte{damaged, other, reset(30)} {
+		b.retireReset(p)
+	}
+	if b.exitQ.count != 3 {
+		t.Fatal("bad reset retired a flow")
+	}
+	<-b.exitReady
+	b.retireReset(reset(777))
+	if b.takeExit() != nil || b.exitQ.retired != 3 || b.queuedBytes.Load() != 0 {
+		t.Fatal("reset failed to reclaim flows")
+	}
+	if err := b.SendOwned(exitTestPacket(80, 50, 18, 100, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.exitReady:
+	default:
+		t.Fatal("lost wakeup after reset")
+	}
+	if b.takeExit() == nil {
+		t.Fatal("no queued packet")
+	}
 }
 
 func TestVolgaExitCallUnderLoad(t *testing.T) {

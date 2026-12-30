@@ -20,12 +20,12 @@ const volgaMinInterval = 500 * time.Millisecond
 // All incarnations of the one exit worker share the same schedule, including
 // across cookie refreshes. The lock is never held while waiting or doing I/O.
 type volgaExitPacer struct {
-	mu       sync.Mutex
-	next     time.Time
-	gap      time.Duration
-	backoff  time.Duration
-	pending  int
-	released chan struct{}
+	mu                      sync.Mutex
+	next                    time.Time
+	gap                     time.Duration
+	backoff                 time.Duration
+	pending, committedBytes int
+	released                chan struct{}
 }
 
 func (p *volgaExitPacer) wait(ctx context.Context) error {
@@ -153,10 +153,11 @@ func (p *volgaExitPacer) remaining() time.Duration {
 // Once encrypted, a batch cannot be reordered or interrupted by a new SYN.
 // Track all committed records, including the worker's local batch, records
 // waiting in the channel and a delivery currently observing Retry-After.
-func (p *volgaExitPacer) adjustPending(delta int) {
+func (p *volgaExitPacer) adjustPending(delta, size int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pending += delta
+	p.committedBytes += size
 	if delta < 0 && p.released != nil {
 		close(p.released)
 		p.released = nil
@@ -173,11 +174,14 @@ func (t *YandexVolgaTransport) ExitBatchWait() func(<-chan struct{}) bool {
 	return func(stop <-chan struct{}) bool {
 		for {
 			p.mu.Lock()
-			limit := volgaExitPostBytes / volgaExitBatchBytes
+			// A compressed ACK group can occupy only a fraction of a
+			// full-size record. Leave room for one full record but allow
+			// additional small groups. The worker enforces the exact limit.
+			full := p.pending >= t.config.BatchSize || p.committedBytes > t.config.BatchMaxBytes-volgaExitBatchBytes
 			if t.stats.HTTP413.Load() > 0 {
-				limit = 1
+				full = p.pending >= 1
 			}
-			if p.pending >= limit {
+			if full {
 				if p.released == nil {
 					p.released = make(chan struct{})
 				}

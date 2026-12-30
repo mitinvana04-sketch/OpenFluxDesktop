@@ -248,7 +248,7 @@ func TestVolgaExitQueueCancel(t *testing.T) {
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("send on stop: %v", err)
 		}
-		if r.config.exitPacer.pending != 0 || r.stats.Unconfirmed.Load() != uint64(cap(r.batchQueue)) {
+		if r.config.exitPacer.pending != 0 || r.config.exitPacer.committedBytes != 0 || r.stats.Unconfirmed.Load() != uint64(cap(r.batchQueue)) {
 			t.Fatal("pending records leaked on shutdown")
 		}
 		if r.stats.QueueWaits.Load() != 2 || r.stats.QueueDrops.Load() != 1 {
@@ -361,23 +361,28 @@ func TestVolgaExitWaitForWorker(t *testing.T) {
 		if !wait(stop) {
 			t.Fatal("initial slot unavailable")
 		}
+		p.adjustPending(4, 1100)
+		if !wait(stop) {
+			t.Fatal("compact records blocked prematurely")
+		}
+		p.adjustPending(-4, -1100)
 		if err := p.wait(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		p.adjustPending(3)
+		p.adjustPending(3, 3*volgaExitBatchBytes)
 		returned := make(chan bool, 1)
 		go func() { returned <- wait(stop) }()
 		synctest.Wait()
 		if len(returned) != 0 {
 			t.Fatal("prebuilt a fourth record")
 		}
-		p.adjustPending(-3)
+		p.adjustPending(-3, -3*volgaExitBatchBytes)
 		if !<-returned || time.Since(start) != volgaMinInterval-2*carrier.config.BatchTimeout {
 			t.Fatal("wrong scheduling lead time", time.Since(start))
 		}
 		carrier.stats.HTTP413.Add(1)
-		p.adjustPending(1)
+		p.adjustPending(1, 1*volgaExitBatchBytes)
 		go func() { returned <- wait(stop) }()
 		synctest.Wait()
 		if len(returned) != 0 {
@@ -387,7 +392,7 @@ func TestVolgaExitWaitForWorker(t *testing.T) {
 		if <-returned {
 			t.Fatal("worker shutdown did not cancel wait")
 		}
-		p.adjustPending(-1)
+		p.adjustPending(-1, -1*volgaExitBatchBytes)
 		stop = make(chan struct{})
 		p.rejected("60")
 		go func() { returned <- wait(stop) }()
