@@ -1,0 +1,764 @@
+--- a/main.go
++++ b/main.go
+@@ -332,4 +332,9 @@
+ 	selectedTransportFlag := flag.String("selected-transport", "", "Selected transport name when --routing-mode=manual")
+ 	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
++	exitTCPWeb := flag.Bool("exit-tcp-web", false, "L4 exit: reject UDP port 443 so web clients can fall back to TCP")
++	exitProtectActive := flag.Bool("exit-protect-active", false, "Defer new client handshakes for 5s after accepted IPv4 traffic on a negotiated exit")
++	exitYandex := flag.Bool("exit-dns-yandex", false, "L4 exit: use Yandex DNS Basic over TCP for core lookups and all tunneled IPv4 port 53 traffic")
++	exitDNSTCP := flag.Bool("exit-dns-tcp", false, "Send mapped UDP DNS questions to the selected resolver over TCP")
++	exitDNSMap := flag.String("exit-dns-map", "", "L4 exit: map listed private DNS addresses to one resolver on UDP/TCP 53")
+ 	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
+ 	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
+@@ -426,4 +431,15 @@
+                                WinDivert.dll + WinDivert64.sys beside the core.
+   -m, --mode=l4                Stream proxy (TCP termination + re-dial).
++      --exit-tcp-web           L4 diagnostic. Reject UDP/443 for all tunneled
++                               apps to test browser TCP fallback.
++      --exit-dns-yandex        Yandex DNS Basic via TCP for the core and all
++                               tunneled IPv4 DNS on port 53. L4 exits only.
++      --exit-dns-map=<private-ip>[+<private-ip>...],<resolver-ip>
++                               L4 exit only. Map UDP/TCP port 53 for the
++                               listed private IPv4 addresses. Off by default.
++      --exit-protect-active    Defer new client handshakes while receiving
++                               IPv4 data or for 5s after it. Requires --negotiate.
++      --exit-dns-tcp           Use TCP to the mapped DNS resolver for UDP
++                               queries. Requires --exit-dns-map.
+   -l, --local-ip=<ip>          Egress IP for SNAT. Auto-detected.
+ 
+@@ -721,4 +737,34 @@
+ 	}
+ 
++	if *exitTCPWeb {
++		if *role != roleExit || *mode != "l4" || !*negotiate {
++			log.Fatal("--exit-tcp-web requires --role=exit --mode=l4 --negotiate")
++		}
++		tunnel.EnableExitTCPWeb()
++		log.Print("[EXIT-WEB] TCP web test enabled, rejecting UDP/443 for every tunneled app")
++	}
++	if *exitProtectActive && (*role != roleExit || !*negotiate) {
++		log.Fatal("--exit-protect-active requires --role=exit --negotiate")
++	}
++	if *exitYandex {
++		if *role != roleExit || *mode != "l4" || *exitDNSMap != "" || *exitDNSTCP || os.Getenv("OPENFLUX_DNS") != "" {
++			log.Fatal("--exit-dns-yandex requires --role=exit --mode=l4 and no other DNS overrides")
++		}
++		tunnel.EnableYandexDNS()
++		log.Printf("[EXIT-DNS] Yandex Basic 77.88.8.8, backup 77.88.8.1, core and IPv4 UDP/TCP 53 via TCP")
++	}
++	if *exitDNSTCP && *exitDNSMap == "" {
++		log.Fatal("--exit-dns-tcp requires --exit-dns-map")
++	}
++	if *exitDNSMap != "" {
++		if *role != roleExit || *mode != "l4" {
++			log.Fatal("--exit-dns-map requires --role=exit --mode=l4")
++		}
++		if err := tunnel.SetExitDNSMap(*exitDNSMap, *exitDNSTCP); err != nil {
++			log.Fatalf("--exit-dns-map: %v", err)
++		}
++		log.Printf("[EXIT-DNS] UDP/TCP 53 mapping enabled: %s udp-via-tcp=%t", *exitDNSMap, *exitDNSTCP)
++	}
++
+ 	if *codec != codecBatched && *codec != codecLegacy {
+ 		log.Fatalf("--codec: unknown value %q (want batched|legacy)", *codec)
+@@ -1000,5 +1046,5 @@
+ 
+ 		caps := transport.CapabilityIPv4 | transport.CapabilityTCP | transport.CapabilityUDP
+-		if *role == roleClient || exitMode == tunnel.ExitModeL3 {
++		if *role == roleClient || exitMode == tunnel.ExitModeL3 || *exitTCPWeb {
+ 			caps |= transport.CapabilityICMPErrors
+ 		}
+@@ -1011,4 +1057,8 @@
+ 			log.Fatal(err)
+ 		}
++		if *exitProtectActive {
++			sess.ProtectActiveExit()
++			log.Printf("[SESSION] exit protection enabled (5s after IPv4 traffic)")
++		}
+ 		if classicCompat {
+ 			sess.SetClassic(*codec)
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -5,5 +5,4 @@
+ 	"errors"
+ 	"fmt"
+-	"io"
+ 	"net"
+ 	"os"
+@@ -63,5 +62,7 @@
+ 	exitMode    ExitMode
+ 	startTime   time.Time
+-	packetCount atomic.Uint64
++	dnsUDP      exitDNSStats
++	streams     exitTCPStats
++	web         *webStats
+ 	stopOnce    sync.Once
+ 	cc          string // the congestion control new connections use
+@@ -147,4 +148,16 @@
+ 
+ 	TuneTCP(t.gvisorStack)
++	if isExitNode && mode == ExitModeL4 && pacedExit(trans) {
++		t.web = &webStats{}
++		// Avoid buffering megabytes per socket behind a low-rate return
++		// path. Backpressure the origin before the shared queue fills up.
++		const flight = exitBaseFlight
++		limit := tcpip.TCPSendBufferSizeRangeOption{Min: flight, Default: flight, Max: exitBusyFlight}
++		if err := t.gvisorStack.SetTransportProtocolOption(tcp.ProtocolNumber, &limit); err != nil {
++			utils.Infof("[EXIT-WEB] send buffer limit failed: %v", err)
++		} else {
++			utils.Infof("[EXIT-WEB] fair queue active, burst scheduling enabled, TCP send buffer=%d..%d bytes", flight, exitBusyFlight)
++		}
++	}
+ 
+ 	// Detect loss only by duplicate ACKs and the RTO, without RACK-TLP. The
+@@ -171,4 +184,7 @@
+ 	tunnelEP.onOutgoingPacket = func(data []byte) {
+ 		network.LogPacket("TUNNEL", toPeer, data)
++		if t.web != nil {
++			t.web.observe(data, false)
++		}
+ 		if err := trans.Send(data); err != nil {
+ 			utils.Debugf("[TUNNEL] trans.Send error: %v", err)
+@@ -186,5 +202,11 @@
+ 			}
+ 			var written []byte
+-			if err := fs.SendFill(size, func(dst []byte) { fill(dst); written = dst }); err != nil {
++			if err := fs.SendFill(size, func(dst []byte) {
++				fill(dst)
++				written = dst
++				if t.web != nil {
++					t.web.observe(dst, false)
++				}
++			}); err != nil {
+ 				utils.Debugf("[TUNNEL] trans.SendFill error: %v", err)
+ 				t.refused(err, written)
+@@ -211,4 +233,11 @@
+ 	trans.Receive(func(data []byte) {
+ 		network.LogPacket("TUNNEL", fromPeer, data)
++		if t.web != nil {
++			t.web.observe(data, true)
++			if fitted := fitWebMSS(data); fitted != nil {
++				t.web.fittedSYN.Add(1)
++				data = fitted
++			}
++		}
+ 		tunnelEP.InjectInbound(data)
+ 	})
+@@ -232,5 +261,19 @@
+ 	t.gvisorStack.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
+ 	udpFwd := udp.NewForwarder(t.gvisorStack, t.handleExitUDP)
+-	t.gvisorStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
++	if exitTCPWeb.Load() && t.exitMode == ExitModeL4 {
++		t.gvisorStack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
++			if id.LocalPort == 443 {
++				if t.web != nil {
++					t.web.udpDenied.Add(1)
++				}
++				// Let gVisor validate the packet and issue its rate-limited ICMP
++				// Port Unreachable. No UDP socket or external datagram is created.
++				return false
++			}
++			return udpFwd.HandlePacket(id, pkt)
++		})
++	} else {
++		t.gvisorStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
++	}
+ }
+ 
+@@ -239,4 +282,5 @@
+ func (t *TCPTunnel) handleExitUDP(r *udp.ForwarderRequest) bool {
+ 	if t.udpFlows.Add(1) > 256 {
++		t.streams.udpLimited.Add(1)
+ 		t.udpFlows.Add(-1)
+ 		return true
+@@ -253,6 +297,15 @@
+ 	}
+ 	local := gonet.NewUDPConn(&wq, ep)
++	target, viaTCP := exitDestination(dest)
++	if viaTCP {
++		utils.SafeGo("exit.dns-tcp", func() {
++			defer t.udpFlows.Add(-1)
++			defer local.Close()
++			t.dnsUDP.serveTCP(local, target)
++		})
++		return true
++	}
+ 	noteUDPBypassesUpstream()
+-	remote, err := dialExitUDP(dest)
++	remote, err := dialExitUDP(target)
+ 	if err != nil {
+ 		utils.Debugf("[EXIT] UDP dial %s failed: %v", dest, err)
+@@ -288,4 +341,11 @@
+ 					return
+ 				}
++				if target != dest {
++					if src == local {
++						t.dnsUDP.sent.Add(1)
++					} else {
++						t.dnsUDP.received.Add(1)
++					}
++				}
+ 			}
+ 		}
+@@ -310,9 +370,22 @@
+ 	}
+ 	r.Complete(false)
+-	local := gonet.NewTCPConn(&wq, ep)
++	base := gonet.NewTCPConn(&wq, ep)
++	var local net.Conn = base
++	if t.web != nil {
++		opts := ep.SocketOptions()
++		opts.SetSendBufferSize(exitBaseFlight, true)
++		if id.LocalPort == 80 || id.LocalPort == 443 {
++			local = &exitWebConn{base, opts, &t.web.largeWriters}
++		}
++	}
+ 
+ 	utils.SafeGo("exit.flow", func() {
+-		remote, err := dialExitTCP(dest)
++		target, _ := exitDestination(dest)
++		remote, err := dialMappedTCP(target, 10*time.Second)
+ 		if err != nil {
++			t.streams.dialFailed.Add(1)
++			if t.web != nil && (id.LocalPort == 80 || id.LocalPort == 443) {
++				t.web.dialFailed.Add(1)
++			}
+ 			utils.Debugf("[EXIT] dial %s failed: %v", dest, err)
+ 			local.Close()
+@@ -330,14 +403,12 @@
+ 		utils.Debugf("[EXIT] %s connected", dest)
+ 
+-		go func() {
+-			buf := make([]byte, 256*1024)
+-			io.CopyBuffer(remote, local, buf)
+-			remote.Close()
+-			local.Close()
+-		}()
+-		buf := make([]byte, 256*1024)
+-		io.CopyBuffer(local, remote, buf)
+-		local.Close()
+-		remote.Close()
++		t.streams.connected.Add(1)
++		if t.web != nil && (id.LocalPort == 80 || id.LocalPort == 443) {
++			t.web.opened.Add(1)
++		}
++		if id.LocalPort == 53 {
++			t.streams.dns.Add(1)
++		}
++		t.streams.bridge(local, remote, t.stopCh)
+ 	})
+ }
+@@ -463,12 +534,26 @@
+ 				time.Since(t.startTime).Round(time.Second),
+ 				t.exitMode.String(),
+-				t.packetCount.Load(),
++				t.tunnelEP.packetIn.Load()+t.tunnelEP.packetOut.Load(),
+ 				stats.TCP.CurrentConnected.Value(),
+ 				stats.TCP.CurrentEstablished.Value(),
+ 				retrans, carrier.QueueWaits, carrier.SendRetries,
+ 			)
++			if t.web != nil {
++				t.web.report()
++				if session := exitSession(t.transport); session != nil {
++					depth, queued, combined, retired, refused := session.ExitQueueStats()
++					utils.Infof("[EXIT-QUEUE] packets=%d bytes=%d combined=%d retired=%d full=%d", depth, queued, combined, retired, refused)
++				}
++			}
++			if t.isExitNode && exitDNS.Load() != nil {
++				utils.Infof("[EXIT-DNS] mapped UDP sent=%d replies=%d failed=%d truncated=%d",
++					t.dnsUDP.sent.Load(), t.dnsUDP.received.Load(), t.dnsUDP.failed.Load(), t.dnsUDP.truncated.Load())
++				c := &t.streams
++				utils.Infof("[EXIT-TCP] opened=%d dns_tcp=%d dial_fail=%d copy_fail=%d up_bytes=%d down_bytes=%d retrans=%d udp_limit=%d",
++					c.connected.Load(), c.dns.Load(), c.dialFailed.Load(), c.copyFailed.Load(), c.up.Load(), c.down.Load(), retrans, c.udpLimited.Load())
++			}
+ 			if utils.DebugEnabled() {
+ 				tc := stats.TCP
+-				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-drops=%d",
++				utils.Debugf("[STATS] tcp: sent=%d recv=%d invalid=%d retrans=%d fastRetrans=%d fastRecovery=%d sackRecovery=%d tlp=%d timeouts=%d slowStartRetrans=%d resets=%d/%d sendErrors=%d | drops=%d nic-rx-packets=%d",
+ 					tc.SegmentsSent.Value(), tc.ValidSegmentsReceived.Value(), tc.InvalidSegmentsReceived.Value(),
+ 					tc.Retransmits.Value(), tc.FastRetransmit.Value(), tc.FastRecovery.Value(), tc.SACKRecovery.Value(),
+@@ -483,5 +568,7 @@
+ 			}
+ 			lastRetrans, lastQueueWaits, lastSendRetries = retrans, carrier.QueueWaits, carrier.SendRetries
+-			t.logBusiestFlow()
++			if utils.Level() >= utils.LevelPackets {
++				t.logBusiestFlow()
++			}
+ 		}
+ 	}
+@@ -564,4 +651,7 @@
+ // wrote it; it is only read here.
+ func (t *TCPTunnel) refused(err error, orig []byte) {
++	if t.web != nil {
++		t.web.refused.Add(1)
++	}
+ 	var big *transport.PacketTooLargeError
+ 	if !errors.As(err, &big) || len(orig) < header.IPv4MinimumSize {
+--- a/tunnel/upstream.go
++++ b/tunnel/upstream.go
+@@ -93,7 +93,15 @@
+ // when one is set.
+ func dialExitTCP(dest string) (net.Conn, error) {
++	return dialExitTCPTimeout(dest, 10*time.Second)
++}
++
++func dialExitTCPTimeout(dest string, timeout time.Duration) (net.Conn, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	return dialExitTCPContext(ctx, dest)
++}
++
++func dialExitTCPContext(ctx context.Context, dest string) (net.Conn, error) {
+ 	if u := exitUpstream.Load(); u != nil {
+-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+-		defer cancel()
+ 		return u.d.DialContext(ctx, "tcp", dest)
+ 	}
+@@ -101,5 +109,5 @@
+ 		return nil, fmt.Errorf("kill-switch: upstream SOCKS5 required but not configured or failed")
+ 	}
+-	return net.DialTimeout("tcp", dest, 10*time.Second)
++	return (&net.Dialer{}).DialContext(ctx, "tcp", dest)
+ }
+ 
+--- a/transport/registry/registry.go
++++ b/transport/registry/registry.go
+@@ -84,5 +84,10 @@
+ 	case "vyandex":
+ 		var t *yandex.YandexVolgaTransport
+-		if o.LowMemory {
++		if o.IsExit && (strings.TrimSpace(url) == "" || url == transport.ContextPlaceholder) {
++			return nil, errors.New("missing vyandex document URL: check --url or --url-file")
++		}
++		if o.IsExit && !o.LowMemory {
++			t = yandex.NewVolgaExit(url, base)
++		} else if o.LowMemory {
+ 			t = yandex.NewYandexVolgaTransportWithConfig(url, base, yandex.SlimVolgaConfig())
+ 		} else {
+--- a/transport/yandex/dial.go
++++ b/transport/yandex/dial.go
+@@ -31,5 +31,8 @@
+ 
+ // lookupIPAddr is the resolver; replaced in tests.
+-var lookupIPAddr = net.DefaultResolver.LookupIPAddr
++var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
++	// CLI resolver overrides are installed after package initialization.
++	return net.DefaultResolver.LookupIPAddr(ctx, host)
++}
+ 
+ // dialIPv4First is a DialContext that tries a host's IPv4 addresses before its
+--- a/transport/yandex/vyandex.go
++++ b/transport/yandex/vyandex.go
+@@ -27,4 +27,5 @@
+ 
+ type VolgaConfig struct {
++	exitPacer           *volgaExitPacer
+ 	MaxIdleConnsPerHost int
+ 	MaxIdleConns        int
+@@ -151,6 +152,14 @@
+ 	HTTPReqsSent      atomic.Uint64
+ 	HTTPReqsFailed    atomic.Uint64
++	LastBadStatus     atomic.Uint32
++	HTTP413           atomic.Uint64
++	Split413          atomic.Uint64
++	Unconfirmed       atomic.Uint64
++	HTTP429           atomic.Uint64
++	Recovered429      atomic.Uint64
++	HTTPDoErrors      atomic.Uint64
+ 	WSReconnects      atomic.Uint64
+ 	QueueDrops        atomic.Uint64
++	QueueWaits        atomic.Uint64
+ 	WorkerBusy        atomic.Int64
+ 	BatchesSent       atomic.Uint64
+@@ -654,10 +663,20 @@
+ 	})
+ 	r.wg.Wait()
++	if p := r.config.exitPacer; p != nil {
++		// A stopped worker may leave records behind during a link refresh.
++		for pkt := range r.batchQueue {
++			p.adjustPending(-1, -len(pkt)-2)
++			r.stats.Unconfirmed.Add(1)
++		}
++	}
+ }
+ 
+-func (r *relayClient) Send(data []byte) error {
++func (r *relayClient) Send(data []byte) (err error) {
+ 	if len(data) == 0 {
+ 		return nil
+ 	}
++	if r.config.exitPacer != nil && len(data) > 65535 {
++		return fmt.Errorf("%w: relay record of %d bytes", transport.ErrRecordTooLarge, len(data))
++	}
+ 	if len(data) > r.config.MaxPayloadBytes {
+ 		return fmt.Errorf("packet too large: %d > %d", len(data), r.config.MaxPayloadBytes)
+@@ -672,14 +691,37 @@
+ 		return fmt.Errorf("transport stopped")
+ 	}
++	if p := r.config.exitPacer; p != nil {
++		p.adjustPending(1, len(cp)+2)
++		defer func() {
++			if err != nil {
++				p.adjustPending(-1, -len(cp)-2)
++			}
++		}()
++	}
+ 	select {
+ 	case r.batchQueue <- cp:
+-		if len(cp) != 1 || cp[0] != 0 {
+-			r.stats.DataPacketsQueued.Add(1)
+-		}
+-		return nil
+ 	default:
+-		r.stats.QueueDrops.Add(1)
+-		return fmt.Errorf("queue full")
++		if r.config.exitPacer == nil {
++			r.stats.QueueDrops.Add(1)
++			return fmt.Errorf("queue full")
++		}
++		// Stop cancels r.ctx before taking stopMu. A bounded wait gives
++		// the exit worker time to drain without a hot outer retry loop.
++		r.stats.QueueWaits.Add(1)
++		timer := time.NewTimer(500 * time.Millisecond)
++		defer timer.Stop()
++		select {
++		case r.batchQueue <- cp:
++		case <-r.ctx.Done():
++			return r.ctx.Err()
++		case <-timer.C:
++			r.stats.QueueDrops.Add(1)
++			return fmt.Errorf("queue full")
++		}
++	}
++	if len(cp) != 1 || cp[0] != 0 {
++		r.stats.DataPacketsQueued.Add(1)
+ 	}
++	return nil
+ }
+ 
+@@ -700,13 +742,14 @@
+ 		}
+ 		r.stats.WorkerBusy.Add(1)
+-		err := r.deliver(batch)
++		err := r.deliverRecords(batch)
++		if p := r.config.exitPacer; p != nil {
++			p.adjustPending(-len(batch), -totalBytes)
++		}
+ 		if err != nil {
+ 			r.stats.HTTPReqsFailed.Add(1)
+ 			utils.Debugf("[VOLGA] batch send failed: %v", err)
+-		} else {
+-			r.stats.HTTPReqsSent.Add(1)
+-			r.stats.BatchesSent.Add(1)
+ 		}
+ 		r.stats.WorkerBusy.Add(-1)
++		clear(batch)
+ 		batch = batch[:0]
+ 		totalBytes = 0
+@@ -724,11 +767,27 @@
+ 				return
+ 			}
++			cost := len(pkt)
++			if r.config.exitPacer != nil {
++				// Include the two-byte length prefix. Never make an existing
++				// batch too large by appending one more record.
++				cost += 2
++				if len(batch) > 0 && totalBytes+cost > r.exitBatchLimit() {
++					timer.Stop()
++					flush()
++				}
++			}
+ 			batch = append(batch, pkt)
+-			totalBytes += len(pkt)
++			totalBytes += cost
+ 
+-			if len(batch) >= r.config.BatchSize || totalBytes >= r.config.BatchMaxBytes {
++			if len(batch) >= r.config.BatchSize || totalBytes >= r.exitBatchLimit() {
+ 				flush()
+ 			} else if len(batch) == 1 {
+-				timer.Reset(r.config.BatchTimeout)
++				wait := r.config.BatchTimeout
++				if p := r.config.exitPacer; p != nil {
++					// Collect small records until the next send slot. The
++					// pacer rechecks the deadline before every HTTP attempt.
++					wait = max(wait, p.remaining())
++				}
++				timer.Reset(wait)
+ 			}
+ 
+@@ -887,6 +946,9 @@
+ 		client.Jar = auth.Session.Jar
+ 	}
+-	resp, err := client.Do(req)
++	resp, err := r.postRelay(&client, req)
+ 	if err != nil {
++		if r.ctx.Err() == nil {
++			r.stats.HTTPDoErrors.Add(1)
++		}
+ 		return err
+ 	}
+@@ -894,11 +956,26 @@
+ 	io.Copy(io.Discard, resp.Body)
+ 
++	if resp.StatusCode != 204 && resp.StatusCode != 200 {
++		r.stats.LastBadStatus.Store(uint32(resp.StatusCode))
++	}
+ 	if resp.StatusCode == http.StatusUnauthorized {
+ 		return fmt.Errorf("%w: status %d", errAuthRejected, resp.StatusCode)
+ 	}
++	if resp.StatusCode == http.StatusRequestEntityTooLarge {
++		r.config.exitPacer.observeGroup(totalBytes+2*len(batch), len(batch), true)
++		r.stats.HTTP413.Add(1)
++		// Repeating an unchanged oversized request would only add load.
++		if utils.Throttled("volga.http413", 5*time.Second) {
++			utils.Infof("[VOLGA] HTTP 413: body=%d bytes, records=%d", len(bodyCopy), len(batch))
++		}
++		return fmt.Errorf("%w (body=%d bytes, records=%d)", errExitOversize, len(bodyCopy), len(batch))
++	}
+ 	if resp.StatusCode != 204 && resp.StatusCode != 200 {
+ 		return fmt.Errorf("status %d", resp.StatusCode)
+ 	}
+ 
++	r.config.exitPacer.observeGroup(totalBytes+2*len(batch), len(batch), false)
++	r.stats.HTTPReqsSent.Add(1)
++	r.stats.BatchesSent.Add(1)
+ 	r.stats.PacketsSent.Add(uint64(len(batch)))
+ 	r.stats.PacketsBatched.Add(uint64(len(batch)))
+@@ -1448,5 +1525,7 @@
+ 			data := t.stats.DataPacketsQueued.Load()
+ 			recvData := t.stats.DataPacketsRecv.Load()
+-			if stalled.Observe(data-lastData, recvData-lastRecvData) {
++			if t.config.exitPacer.paused() {
++				stalled = stalledTraffic{}
++			} else if stalled.Observe(data-lastData, recvData-lastRecvData) {
+ 				utils.Debugf("[VOLGA] outbound traffic has no replies; refreshing the session")
+ 				t.linkMu.Lock()
+@@ -1462,5 +1541,17 @@
+ 			batched := t.stats.PacketsBatched.Load()
+ 
+-			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d",
++			if t.config.exitPacer != nil && !utils.DebugEnabled() {
++				t.linkMu.Lock()
++				queued := 0
++				if t.relay != nil {
++					queued = len(t.relay.batchQueue)
++				}
++				t.linkMu.Unlock()
++				utils.Infof("[VOLGA-STATS] last_5s sent_bytes=%d recv_bytes=%d posts=%d fail=%d | total_429=%d recovered_429=%d total_413=%d request_errors=%d queue_full=%d waits=%d queued=%d/%d split_413=%d unconfirmed=%d last_bad_status=%d post_budget=%d",
++					bytes-lastBytes, recvBytes-lastRecvBytes, httpReqs-lastHTTP, failed-lastFailed,
++					t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load(), t.stats.QueueDrops.Load(),
++					t.stats.QueueWaits.Load(), queued, t.config.QueueSize, t.stats.Split413.Load(), t.stats.Unconfirmed.Load(), t.stats.LastBadStatus.Load(), t.config.exitPacer.postBudget(t.config.BatchMaxBytes))
++			}
++			utils.Debugf("[VOLGA-STATS] send %d pkt/s (%d KB/s) | http %d req/s fail %d | batch %d (avg %.1f pkt) | recv %d pkt/s (%d KB/s) | busy %d/%d | last_bad_status=%d total_413=%d request_errors=%d total_429=%d recovered_429=%d queue_full=%d",
+ 				(sent-lastSent)/5, (bytes-lastBytes)/5/1024,
+ 				(httpReqs-lastHTTP)/5, failed-lastFailed,
+@@ -1468,5 +1559,7 @@
+ 				float64(batched-lastBatched)/float64(maxU64(batches-lastBatches, 1)),
+ 				(recv-lastRecv)/5, (recvBytes-lastRecvBytes)/5/1024,
+-				t.stats.WorkerBusy.Load(), t.config.WorkerCount)
++				t.stats.WorkerBusy.Load(), t.config.WorkerCount,
++				t.stats.LastBadStatus.Load(), t.stats.HTTP413.Load(), t.stats.HTTPDoErrors.Load(),
++				t.stats.HTTP429.Load(), t.stats.Recovered429.Load(), t.stats.QueueDrops.Load())
+ 
+ 			lastSent, lastBytes = sent, bytes
+--- a/transport/session.go
++++ b/transport/session.go
+@@ -41,4 +41,6 @@
+ 	noPong            bool
+ 
++	protectActive bool
++	lastIPv4      time.Time // last accepted data from this peer, excluding keepalives
+ 	candidate     *candidatePeer
+ 	candidateLast time.Time
+@@ -241,4 +243,15 @@
+ 		priority:  priority,
+ 	}
++	if p, ok := raw.(interface {
++		ExitBatchWait() func(<-chan struct{}) bool
++	}); ok && s.exit {
++		link.batched.exitWait = p.ExitBatchWait()
++		if link.batched.exitWait != nil && batchHint > 0 {
++			// A single encrypted record cannot be split after a 413.
++			link.batched.maxBatchBytes = min(batchHint, link.batched.maxBatchBytes)
++			link.batched.strictBatch = true
++			link.batched.initExitQueue()
++		}
++	}
+ 	cheap := false
+ 	if c, ok := raw.(CheapBytesCarrier); ok {
+@@ -794,4 +807,5 @@
+ 
+ func (s *Session) resetLocked() {
++	s.lastIPv4 = time.Time{}
+ 	s.ready = false
+ 	s.peer = [32]byte{}
+@@ -1520,4 +1534,12 @@
+ }
+ 
++// ProtectActiveExit gives an active client priority over a second process
++// using the same profile. A stopped client cannot renew the grace period.
++func (s *Session) ProtectActiveExit() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.protectActive = s.exit
++}
++
+ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
+ 	now := time.Now()
+@@ -1528,4 +1550,5 @@
+ 
+ 	if cand != nil && cand.sender == sender && env.Peer == cand.local {
++		s.lastIPv4 = time.Time{}
+ 		s.local = cand.local
+ 		s.peer = sender
+@@ -1558,4 +1581,13 @@
+ 		return
+ 	}
++	// Only defer a new offer. A candidate that already received an offer
++	// may have started sending data, so always complete the normal exchange.
++	if s.protectActive && now.Sub(s.lastIPv4) < 5*time.Second && (cand == nil || cand.sender != sender) {
++		s.mu.Unlock()
++		if utils.Throttled("exit.active-peer", 10*time.Second) {
++			utils.Infof("[SESSION] active client receiving priority, retry after 5s without IPv4 data. Check for another instance using this profile.")
++		}
++		return
++	}
+ 	if cand == nil || cand.sender != sender {
+ 		if now.Sub(s.candidateLast) < candidateInterval {
+@@ -1639,6 +1671,12 @@
+ 	}
+ 	link.lastHeard = time.Now()
++	if s.protectActive {
++		s.lastIPv4 = link.lastHeard
++	}
+ 	cb := s.dataCallback
+ 	s.mu.Unlock()
++	if link.batched.exitQ != nil && payload[9] == 6 {
++		link.batched.retireReset(p)
++	}
+ 	n := s.cntDataRecv.Add(1)
+ 	if n == 1 || n%100 == 0 {
+--- a/transport/encrypted.go
++++ b/transport/encrypted.go
+@@ -333,6 +333,6 @@
+ 					r.send = (r.send + 1) % len(keys)
+ 					if utils.Throttled("crypto.rotate."+r.side, 10*time.Second) {
+-						utils.Infof("[CRYPTO] no answer from the peer under KDF context %q for %v; trying %q",
+-							keys[prev].context, contextRotateEvery, keys[r.send].context)
++						utils.Infof("[CRYPTO] no answer under KDF context #%d for %v, trying #%d",
++							prev, contextRotateEvery, r.send)
+ 					}
+ 				}
+@@ -383,5 +383,4 @@
+ func (r *keyRing) adopt(idx int, heard bool) {
+ 	ctx := r.key(idx).context
+-	primary := r.key(0).context
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+@@ -405,6 +404,5 @@
+ 		utils.Debugf("[CRYPTO] side=%s peer is back on the primary KDF context %q", r.side, ctx)
+ 	case utils.Throttled("crypto.adopt."+r.side, 10*time.Second):
+-		utils.Infof("[CRYPTO] peer derives its keys from KDF context %q, not %q as this side does: switched to it (both sides should be updated to the same core)",
+-			ctx, primary)
++		utils.Infof("[CRYPTO] switched to the peer's compatible KDF context #%d", idx)
+ 	}
+ }
+@@ -426,6 +424,6 @@
+ 		return
+ 	}
+-	utils.Infof("[CRYPTO] %d packets from the peer failed authentication under all %d KDF contexts tried (primary %q, sha256 %s): the encryption key differs from the peer's",
+-		n, len(keys), keys[0].context, utils.Sha256Short([]byte(keys[0].context)))
++	utils.Infof("[CRYPTO] %d packets from the peer failed authentication under all %d KDF contexts tried. Check the key and profile on both devices.",
++		n, len(keys))
+ }
+ 
+--- a/transport/batched.go
++++ b/transport/batched.go
+@@ -51,5 +51,7 @@
+ 	Transport
+ 
+-	queue chan []byte
++	queue     chan []byte
++	exitQ     *exitFlowQueue
++	exitReady chan struct{}
+ 	// ctrl carries control frames (TrySend): they go out ahead of the queued data, and a full ctrl drops
+ 	// the frame, so nothing that sends one can be held by a carrier that takes nothing.
+@@ -67,4 +69,5 @@
+ 	space         chan struct{}
+ 	lingerMs      int
++	exitWait      func(<-chan struct{}) bool // defer scheduling while the HTTP worker is busy
+ 	maxBatchBytes int
+ 	maxBatchCount int
+@@ -202,4 +205,7 @@
+ 		return fmt.Errorf("packet too large for batch record: %d bytes", len(p))
+ 	}
++	if b.exitQ != nil {
++		return b.sendExit(p)
++	}
+ 	if err := b.reserve(int64(len(p))); err != nil {
+ 		return err
+@@ -412,4 +418,7 @@
+ 	var carry []byte // a packet that did not fit the strict batch being built: it starts the next one
+ 	for b.running.Load() {
++		if b.exitWait != nil && !b.exitWait(b.stopCh) {
++			return
++		}
+ 		var first []byte
+ 		if carry != nil {
+@@ -424,4 +433,9 @@
+ 					return
+ 				case first = <-b.ctrl:
++				case <-b.exitReady:
++					first = b.takeExit()
++					if first == nil {
++						continue
++					}
+ 				case first = <-b.queue:
+ 					b.took(first)
+@@ -445,4 +459,9 @@
+ 			default:
+ 				select {
++				case <-b.exitReady:
++					p = b.takeExit()
++					if p == nil {
++						continue
++					}
+ 				case p = <-b.queue:
+ 					b.took(p)
+@@ -472,5 +491,6 @@
+ 			time.Since(b.lastFlush) > time.Duration(b.lingerMs)*time.Millisecond
+ 		if !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
+-			timer := time.NewTimer(time.Duration(b.lingerMs) * time.Millisecond)
++			linger := time.Duration(b.lingerMs) * time.Millisecond
++			timer := time.NewTimer(linger)
+ 		linger:
+ 			for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
+@@ -487,4 +507,15 @@
+ 					batch = append(batch, p)
+ 					size += 2 + len(p)
++				case <-b.exitReady:
++					p := b.takeExit()
++					if p == nil {
++						continue
++					}
++					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
++						carry = p
++						break linger
++					}
++					batch = append(batch, p)
++					size += 2 + len(p)
+ 				case p := <-b.queue:
+ 					b.took(p)
+@@ -506,5 +537,11 @@
+ 		}
+ 
+-		encoded := encodeBatchGated(batch, &b.gate)
++		gate := &b.gate
++		// Isolated frames can be incompressible. Always try the existing
++		// codec for groups on a paced link, retaining raw data if smaller.
++		if b.exitWait != nil && len(batch) > 1 {
++			gate = nil
++		}
++		encoded := encodeBatchGated(batch, gate)
+ 		b.lastFlush = time.Now()
+ 		// The packets were handed over with SendOwned (or copied by Send): their

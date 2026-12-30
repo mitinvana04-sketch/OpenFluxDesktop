@@ -38,6 +38,8 @@ programs ──> Wintun / utun  or  SOCKS5 / HTTP ──> OpenFlux core ──> 
                                                   (bundled)         priorities, failover       --mode l4 | l3
 ```
 
+[Standalone L4 server](server/README.md) · Build a separate exit binary with optional DNS mapping and smaller Volga requests.
+
 ## Capabilities
 
 ### Tunnel
